@@ -286,6 +286,14 @@ class TestOpenVikingConfigSchema:
         assert fields["recall_limit"]["maximum"] == 100
         assert fields["recall_score_threshold"]["type"] == "number"
         assert fields["recall_prefer_abstract"]["type"] == "boolean"
+        assert fields["session_start_memory_enabled"] == {
+            "key": "session_start_memory_enabled",
+            "description": (
+                "Inject the OpenViking profile and preference/entity indexes once per session"
+            ),
+            "type": "boolean",
+            "default": True,
+        }
         assert provider._recall_config() == {
             "limit": 6,
             "score_threshold": 0.15,
@@ -312,6 +320,7 @@ memory:
     recall_limit: 12
     recall_score_threshold: 0.42
     recall_max_injected_chars: 8000
+    session_start_memory_enabled: false
     profile_token_budget: 7000
     recall_timeout_seconds: 2.0
     recall_request_timeout_seconds: 1.5
@@ -338,6 +347,7 @@ memory:
         assert cfg["full_read_limit"] == 5
         assert cfg["prefer_abstract"] is True
         assert cfg["resources"] is True
+        assert provider._session_start_memory_enabled() is False
         assert provider._profile_token_budget() == 7000
 
     def test_recall_config_env_overrides_config_yaml(self, monkeypatch, tmp_path):

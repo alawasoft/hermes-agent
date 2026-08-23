@@ -585,6 +585,7 @@ def test_runtime_does_not_autostart_when_local_server_reports_unhealthy(monkeypa
             return {"healthy": False}
 
     monkeypatch.setattr(openviking_module, "_VikingClient", FakeVikingClient)
+    monkeypatch.setattr(openviking_module, "_local_listener_suffix", lambda _endpoint: "")
     monkeypatch.setattr(
         openviking_module,
         "_start_local_openviking_server",
@@ -1426,6 +1427,39 @@ def test_prefetch_prepends_session_start_memory_context_once_per_session():
         ),
     ]
     assert provider._search_prefetch_context.call_count == 2
+
+
+def test_prefetch_can_disable_unconditional_session_start_memory(monkeypatch):
+    monkeypatch.setenv("OPENVIKING_SESSION_START_MEMORY_ENABLED", "true")
+    monkeypatch.setattr(
+        openviking_module,
+        "_load_hermes_openviking_config",
+        lambda: {"session_start_memory_enabled": False},
+    )
+    provider = _make_prefetch_provider()
+    calls = _mock_session_start_reads(
+        provider,
+        {
+            ("/api/v1/content/read", "viking://user/memories/profile.md"): (
+                "This contaminated profile must not be injected."
+            ),
+            ("/api/v1/fs/ls", "viking://user/memories/preferences"): _memory_listing(
+                {"isDir": False, "rel_path": "Caroline/bad.md", "abstract": "wrong identity"},
+            ),
+        },
+    )
+    provider._search_prefetch_context = MagicMock(
+        return_value="- [events]\n  targeted recall still works",
+    )
+
+    context = provider.prefetch("What should we recall?", session_id="sid-isolated")
+
+    assert "targeted recall still works" in context
+    assert "<user-profile" not in context
+    assert "<available-memories>" not in context
+    assert "Caroline" not in context
+    assert calls == []
+    assert provider._search_prefetch_context.call_count == 1
 
 
 def test_prefetch_reinjects_after_in_place_compression_same_session():

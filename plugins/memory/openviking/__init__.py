@@ -86,6 +86,7 @@ _DEFAULT_RECALL_LIMIT = 6
 _DEFAULT_RECALL_SCORE_THRESHOLD = 0.15
 _DEFAULT_RECALL_MAX_INJECTED_CHARS = 4000
 _DEFAULT_PROFILE_TOKEN_BUDGET = 6000
+_DEFAULT_SESSION_START_MEMORY_ENABLED = True
 _DEFAULT_RECALL_TIMEOUT_SECONDS = 4.0
 _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS = 3.0
 _DEFAULT_RECALL_FULL_READ_LIMIT = 2
@@ -2374,6 +2375,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 "env_var": "OPENVIKING_RECALL_MAX_INJECTED_CHARS",
             },
             {
+                "key": "session_start_memory_enabled",
+                "description": (
+                    "Inject the OpenViking profile and preference/entity indexes once per session"
+                ),
+                "type": "boolean",
+                "default": _DEFAULT_SESSION_START_MEMORY_ENABLED,
+            },
+            {
                 "key": "profile_token_budget",
                 "description": "Maximum session-start memory tokens injected",
                 "type": "integer",
@@ -3765,6 +3774,27 @@ class OpenVikingMemoryProvider(MemoryProvider):
             ),
         }
 
+    def _session_start_memory_enabled(self) -> bool:
+        cfg = _load_hermes_openviking_config()
+        value = cfg.get(
+            "session_start_memory_enabled",
+            _DEFAULT_SESSION_START_MEMORY_ENABLED,
+        )
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"1", "true", "yes", "on"}:
+                return True
+            if normalized in {"0", "false", "no", "off"}:
+                return False
+        self._warn_invalid_setting_once(
+            "memory.openviking.session_start_memory_enabled",
+            value,
+            _DEFAULT_SESSION_START_MEMORY_ENABLED,
+        )
+        return _DEFAULT_SESSION_START_MEMORY_ENABLED
+
     def _profile_token_budget(self) -> int:
         cfg = _load_hermes_openviking_config()
         return self._setting_int(
@@ -4055,6 +4085,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         )
 
     def _session_start_memory_context(self, session_id: str) -> str:
+        if not self._session_start_memory_enabled():
+            return ""
         session_key = session_id or self._session_id or "__openviking_default_session__"
         if session_key in self._profile_prefetched_sessions:
             return ""
