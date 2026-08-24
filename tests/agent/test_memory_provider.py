@@ -724,6 +724,16 @@ class TestSequentialDispatchRouting:
         assert result["handled"] == "hindsight_recall"
         assert result["args"] == {"query": "alice"}
 
+    def test_shutdown_does_not_teardown_provider_when_worker_drain_times_out(self):
+        mgr = MemoryManager()
+        provider = FakeMemoryProvider("builtin")
+        mgr.add_provider(provider)
+        mgr._drain_sync_executor = MagicMock(return_value=False)
+
+        mgr.shutdown_all()
+
+        assert provider.shutdown_called is False
+
 
 
     def test_tool_names_include_all_providers(self):

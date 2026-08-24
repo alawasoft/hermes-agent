@@ -72,7 +72,15 @@ def session_with_history(server, db):
     session_key = "tui-undo-1"
     db.create_session(session_key, source="tui")
     for i in range(1, 4):
-        db.append_message(session_key, "user", f"question {i}")
+        db.append_message(
+            session_key,
+            "user",
+            f"question {i}",
+            api_content=(
+                '## OpenViking Context\n<user-profile uri="viking://user/memories/profile.md">'
+                if i == 3 else None
+            ),
+        )
         db.append_message(session_key, "assistant", f"answer {i}")
     history = db.get_messages_as_conversation(session_key)
     agent = MagicMock()
@@ -108,5 +116,38 @@ def test_undo_returns_prefill_with_target_text(server, session_with_history):
     assert "Undid" in result["notice"]
     assert s["history"]
     assert all("_row_id" in message for message in s["history"])
+    agent._memory_manager.on_session_switch.assert_called_once_with(
+        session_key,
+        parent_session_id="",
+        reset=False,
+        rewound=True,
+        session_start_memory_removed=True,
+    )
+
+
+def test_undo_targeted_recall_does_not_report_session_start_removal(
+    server, db, session_with_history
+):
+    sid, session_key, s, agent = session_with_history
+    db.append_message(
+        session_key,
+        "user",
+        "question 4",
+        api_content=(
+            "## OpenViking Context\n"
+            "- [entity]\n  <uri>viking://user/memories/entities/topic.md</uri>"
+        ),
+    )
+    db.append_message(session_key, "assistant", "answer 4")
+    s["history"] = db.get_messages_as_conversation(session_key)
+
+    _call(server, "command.dispatch", session_id=sid, name="undo", arg="")
+
+    assert (
+        agent._memory_manager.on_session_switch.call_args.kwargs[
+            "session_start_memory_removed"
+        ]
+        is False
+    )
 
 

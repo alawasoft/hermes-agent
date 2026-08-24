@@ -918,7 +918,6 @@ def _(rid, params: dict) -> dict:
             user_originated_turn_view,
         )
         from agent.message_content import flatten_message_text
-
         with session["history_lock"]:
             if session.get("running"):
                 return _err(
@@ -938,6 +937,16 @@ def _(rid, params: dict) -> dict:
                 return _err(rid, 4018, "no user messages to undo")
             turns_undone = min(n, len(user_indices))
             target_position = len(user_indices) - turns_undone
+            target_index = user_indices[target_position]
+            session_start_memory_removed = any(
+                "## OpenViking Context" in str(message.get("api_content") or "")
+                and (
+                    '<user-profile uri="viking://' in str(message.get("api_content") or "")
+                    or "<available-memories>" in str(message.get("api_content") or "")
+                )
+                for message in history[target_index:]
+                if isinstance(message, dict)
+            )
             try:
                 active, live_view, rewound_count = _rewind_active_session_history(
                     session, target_position
@@ -960,6 +969,7 @@ def _(rid, params: dict) -> dict:
                         parent_session_id="",
                         reset=False,
                         rewound=True,
+                        session_start_memory_removed=session_start_memory_removed,
                     )
                 except Exception:
                     pass

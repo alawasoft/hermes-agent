@@ -190,7 +190,7 @@ class TestOpenVikingSkillQuerySafety:
         RecordingVikingClient.calls = []
         monkeypatch.setattr(openviking_plugin, "_VikingClient", RecordingVikingClient)
         provider = OpenVikingMemoryProvider()
-        provider._client = cast(Any, object())
+        provider._client = cast(Any, RecordingVikingClient())
         provider._endpoint = "http://openviking.test"
         provider._api_key = ""
         provider._account = "default"
@@ -671,7 +671,7 @@ class TestOpenVikingAutoRecallPrefetch:
                         self._send_json({"result": "E2E user profile."})
                         return
                     records["reads"].append(uri)
-                    self._send_json({"result": {"content": "E2E full L2 memory content."}})
+                    self._send_json({"result": {"content": "ICAIMS E2E full L2 memory content."}})
                     return
                 if parsed.path == "/api/v1/fs/ls":
                     query = {key: values[0] for key, values in parse_qs(parsed.query).items()}
@@ -708,18 +708,18 @@ class TestOpenVikingAutoRecallPrefetch:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 records["headers"].append(dict(self.headers))
-                if self.path == "/api/v1/search/search":
+                if self.path == "/api/v1/search/find":
                     records["searches"].append(payload)
                     if payload.get("context_type") == "memory":
                         self._send_json({
                             "result": {
                                 "memories": [
                                     {
-                                        "uri": "viking://user/peers/hermes/memories/e2e-full.md",
+                                        "uri": "viking://user/peers/hermes/memories/icaims-e2e-full.md",
                                         "score": 0.9,
                                         "level": 2,
                                         "category": "events",
-                                        "abstract": "E2E abstract should not be injected.",
+                                        "abstract": "ICAIMS E2E abstract should not be injected.",
                                     }
                                 ],
                                 "resources": [],
@@ -753,7 +753,7 @@ class TestOpenVikingAutoRecallPrefetch:
         provider = OpenVikingMemoryProvider()
         try:
             provider.initialize("e2e-session")
-            block = provider.prefetch("What should we recall?", session_id="e2e-session")
+            block = provider.prefetch("UMS conference ICAIMS", session_id="e2e-session")
         finally:
             provider.shutdown()
             server.shutdown()
@@ -764,9 +764,11 @@ class TestOpenVikingAutoRecallPrefetch:
         assert "E2E user profile." in block
         assert "owner/answers.md — Prefers source-backed answers." in block
         assert "people/ada.md — Ada is the project owner." in block
-        assert "E2E full L2 memory content." in block
-        assert "E2E abstract should not be injected." not in block
-        assert records["reads"] == ["viking://user/peers/hermes/memories/e2e-full.md"]
+        assert "ICAIMS E2E full L2 memory content." in block
+        assert "ICAIMS E2E abstract should not be injected." not in block
+        assert records["reads"] == [
+            "viking://user/peers/hermes/memories/icaims-e2e-full.md"
+        ]
         assert [listing["uri"] for listing in records["listings"]] == [
             "viking://user/memories/preferences",
             "viking://user/memories/entities",
@@ -777,7 +779,7 @@ class TestOpenVikingAutoRecallPrefetch:
         assert all(listing["node_limit"] == "512" for listing in records["listings"])
         assert len(records["searches"]) == 1
         assert records["searches"][0]["context_type"] == "memory"
-        assert records["searches"][0]["session_id"] == "e2e-session"
+        assert "session_id" not in records["searches"][0]
         assert "target_uri" not in records["searches"][0]
         assert all(payload["limit"] == 24 for payload in records["searches"])
         assert all("top_k" not in payload for payload in records["searches"])
@@ -1021,7 +1023,7 @@ class TestEnsureClientReloadsEnv:
         release_start = threading.Event()
         second_started = threading.Event()
 
-        def start_local(endpoint):
+        def start_local(endpoint, **_kwargs):
             with start_lock:
                 start_calls.append(endpoint)
             first_start_entered.set()
@@ -1178,7 +1180,7 @@ class TestUnavailableWarningsPromiseRetry:
         monkeypatch.setattr(
             openviking_plugin,
             "_start_local_openviking_server",
-            lambda endpoint: (
+            lambda endpoint, **_kwargs: (
                 openviking_plugin._LOCAL_SERVER_FAILED,
                 "openviking-server was not found on PATH.",
             ),

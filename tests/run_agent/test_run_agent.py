@@ -1647,6 +1647,34 @@ class TestFormatToolsForSystemMessage:
 
 
 class TestExecuteToolCalls:
+    def test_sequential_memory_provider_tool_receives_live_session_id(self, agent):
+        manager = MagicMock()
+        manager.has_tool.return_value = True
+        manager.handle_tool_call.return_value = '{"ok": true}'
+        agent._memory_manager = manager
+        agent.session_id = "sid-live"
+        tc = _mock_tool_call(name="viking_search", arguments='{"query":"x"}', call_id="c1")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+
+        agent._execute_tool_calls_sequential(mock_msg, [], "task-1")
+
+        manager.handle_tool_call.assert_called_once_with(
+            "viking_search", {"query": "x"}, session_id="sid-live"
+        )
+
+    def test_direct_memory_provider_tool_receives_live_session_id(self, agent):
+        manager = MagicMock()
+        manager.has_tool.return_value = True
+        manager.handle_tool_call.return_value = '{"ok": true}'
+        agent._memory_manager = manager
+        agent.session_id = "sid-live"
+
+        agent._invoke_tool("viking_search", {"query": "x"}, "task-1")
+
+        manager.handle_tool_call.assert_called_once_with(
+            "viking_search", {"query": "x"}, session_id="sid-live"
+        )
+
     def test_single_tool_executed(self, agent):
         tc = _mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id="c1")
         mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])

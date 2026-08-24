@@ -9,7 +9,7 @@ Covers:
   "too long" + "empty after cleanup" pair.
 """
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tests.cli.test_cli_init import _make_cli
 
@@ -53,3 +53,60 @@ def test_title_too_long_prints_single_error(capsys):
     # The length error should fire; the contradictory "empty after cleanup"
     # message must NOT also appear.
     assert "empty after cleanup" not in out.lower()
+
+
+def test_cli_undo_reports_removed_openviking_sidecar():
+    cli = _make_cli()
+    cli.session_id = "sid-cli"
+    cli._session_db = None
+    cli.agent = MagicMock()
+    cli.agent._memory_manager = MagicMock()
+    cli.conversation_history = [
+        {
+            "role": "user",
+            "content": "topic",
+            "api_content": (
+                '## OpenViking Context\n'
+                '<user-profile uri="viking://user/memories/profile.md">'
+            ),
+        },
+        {"role": "assistant", "content": "reply"},
+    ]
+
+    cli.undo_last(1, prefill=False)
+
+    cli.agent._memory_manager.on_session_switch.assert_called_once_with(
+        "sid-cli",
+        parent_session_id="",
+        reset=False,
+        rewound=True,
+        session_start_memory_removed=True,
+    )
+
+
+def test_cli_undo_targeted_recall_does_not_report_session_start_removal():
+    cli = _make_cli()
+    cli.session_id = "sid-cli"
+    cli._session_db = None
+    cli.agent = MagicMock()
+    cli.agent._memory_manager = MagicMock()
+    cli.conversation_history = [
+        {
+            "role": "user",
+            "content": "topic",
+            "api_content": (
+                "## OpenViking Context\n"
+                "- [entity]\n  <uri>viking://user/memories/entities/topic.md</uri>"
+            ),
+        },
+        {"role": "assistant", "content": "reply"},
+    ]
+
+    cli.undo_last(1, prefill=False)
+
+    assert (
+        cli.agent._memory_manager.on_session_switch.call_args.kwargs[
+            "session_start_memory_removed"
+        ]
+        is False
+    )

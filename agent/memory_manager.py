@@ -388,6 +388,7 @@ class MemoryManager:
         # _submit_background() and the sync_all/queue_prefetch_all rationale.
         self._sync_executor: Optional[ThreadPoolExecutor] = None
         self._sync_executor_lock = threading.Lock()
+        self._sync_worker_state = threading.local()
         # Futures are tracked by durability class so shutdown can give writes
         # a bounded FIFO drain, then explicitly report anything abandoned.
         self._background_futures: Dict[Future, str] = {}
@@ -732,33 +733,40 @@ class MemoryManager:
 
     # -- Background dispatch -------------------------------------------------
 
-    def _submit_background(self, fn, *, kind: str = "write") -> None:
-        """Queue ``fn`` on the serialized worker and track its durability class.
+    def _submit_background(self, fn, *, kind: str = "write") -> Optional[Future]:
+        """Queue ``fn`` on the serialized worker and return its tracked future.
 
-        The submitted callable is wrapped with the CALLER's contextvars:
-        profile isolation in multi-profile processes (gateway multiplexer,
-        dashboard, cron) is a ContextVar-scoped HERMES_HOME override, and
-        executor worker threads start with empty contexts — without the
-        wrap, a provider resolving ambient state (config paths, secrets)
-        from the worker would silently land on the default profile.
+        The submitted callable is wrapped with the CALLER's contextvars and a
+        thread-local worker marker. Lifecycle hooks use that marker to enqueue
+        themselves behind prior writes without recursively queueing once their
+        callback reaches the single worker.
         """
         import contextvars
         from functools import partial
 
         ctx = contextvars.copy_context()
-        fn = partial(ctx.run, fn)
+        contextual_fn = partial(ctx.run, fn)
+
+        def _run_on_sync_worker():
+            previous = getattr(self._sync_worker_state, "active", False)
+            self._sync_worker_state.active = True
+            try:
+                return contextual_fn()
+            finally:
+                self._sync_worker_state.active = previous
+
         executor = self._get_sync_executor()
         if executor is None:
             if self._shutting_down:
                 logger.warning("Memory manager is shutting down; rejecting late %s task", kind)
-                return
+                return None
             # Creation failure outside shutdown: preserve the historical
             # fail-safe behavior and run the operation inline.
             try:
-                fn()
+                _run_on_sync_worker()
             except Exception as e:  # pragma: no cover - fn guards internally
                 logger.debug("Inline memory background task failed: %s", e)
-            return
+            return None
         try:
             # Make submit+tracking atomic with the shutdown snapshot. The
             # callback is attached after releasing the lock because an already
@@ -766,18 +774,20 @@ class MemoryManager:
             with self._sync_executor_lock:
                 if self._shutting_down:
                     logger.warning("Memory manager is shutting down; rejecting late %s task", kind)
-                    return
-                future = executor.submit(fn)
+                    return None
+                future = executor.submit(_run_on_sync_worker)
                 self._background_futures[future] = kind
             future.add_done_callback(self._forget_background_future)
+            return future
         except RuntimeError:
             if self._shutting_down:
                 logger.warning("Memory manager shut down during %s submission; task rejected", kind)
-                return
+                return None
             try:
-                fn()
+                _run_on_sync_worker()
             except Exception as e:  # pragma: no cover - fn guards internally
                 logger.debug("Inline memory background task failed: %s", e)
+            return None
 
     def _forget_background_future(self, future: Future) -> None:
         with self._sync_executor_lock:
@@ -815,6 +825,8 @@ class MemoryManager:
         exists), False on timeout. Used at real session boundaries and by
         tests that need to assert provider state deterministically.
         """
+        if getattr(self._sync_worker_state, "active", False):
+            return True
         executor = self._sync_executor
         if executor is None:
             return True
@@ -914,6 +926,22 @@ class MemoryManager:
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Notify all providers of session end."""
+        if not getattr(self._sync_worker_state, "active", False):
+            snapshot = list(messages or [])
+            future = self._submit_background(
+                lambda: self.on_session_end(snapshot),
+                kind="write",
+            )
+            if future is not None:
+                try:
+                    future.result(timeout=_SYNC_DRAIN_TIMEOUT_S)
+                except TimeoutError:
+                    logger.warning(
+                        "Memory session-end boundary exceeded %.2fs; it remains "
+                        "queued ahead of all later memory work",
+                        _SYNC_DRAIN_TIMEOUT_S,
+                    )
+            return
         for provider in self._providers:
             try:
                 provider.on_session_end(messages)
@@ -998,6 +1026,28 @@ class MemoryManager:
         state should invalidate.
         """
         if not new_session_id:
+            return
+        if not getattr(self._sync_worker_state, "active", False):
+            boundary_kwargs = dict(kwargs)
+            future = self._submit_background(
+                lambda: self.on_session_switch(
+                    new_session_id,
+                    parent_session_id=parent_session_id,
+                    reset=reset,
+                    rewound=rewound,
+                    **boundary_kwargs,
+                ),
+                kind="write",
+            )
+            if future is not None:
+                try:
+                    future.result(timeout=_SYNC_DRAIN_TIMEOUT_S)
+                except TimeoutError:
+                    logger.warning(
+                        "Memory session-switch boundary exceeded %.2fs; it remains "
+                        "queued ahead of all later memory work",
+                        _SYNC_DRAIN_TIMEOUT_S,
+                    )
             return
         # Only forward ``rewound`` when it's actually set. Passing it
         # unconditionally would inject ``rewound=False`` into every
@@ -1200,7 +1250,12 @@ class MemoryManager:
         daemon, so anything still wedged past the drain window dies with
         the interpreter rather than blocking exit.
         """
-        self._drain_sync_executor()
+        if not self._drain_sync_executor():
+            logger.warning(
+                "Memory providers remain owned because background work did not drain; "
+                "skipping provider teardown to prevent post-teardown writes"
+            )
+            return
         for provider in reversed(self._providers):
             try:
                 provider.shutdown()
@@ -1216,7 +1271,7 @@ class MemoryManager:
         with self._sync_executor_lock:
             return dict(self._shutdown_drain_state)
 
-    def _drain_sync_executor(self) -> None:
+    def _drain_sync_executor(self) -> bool:
         """Give queued FIFO work a bounded chance, then abandon explicitly."""
         with self._sync_executor_lock:
             self._shutting_down = True
@@ -1230,7 +1285,7 @@ class MemoryManager:
                 "active_tasks": sum(not future.done() for future in tracked),
             }
         if executor is None:
-            return
+            return True
 
         # shutdown(wait=False) closes submission without touching the FIFO.
         # Waiting on the tracked futures lets the real single-worker executor
@@ -1240,7 +1295,7 @@ class MemoryManager:
         if not pending:
             with self._sync_executor_lock:
                 self._shutdown_drain_state.update(status="drained", active_tasks=0)
-            return
+            return True
 
         abandoned_writes = 0
         abandoned_prefetches = 0
@@ -1270,6 +1325,7 @@ class MemoryManager:
             abandoned_prefetches,
             active_tasks,
         )
+        return False
 
     def initialize_all(self, session_id: str, **kwargs) -> None:
         """Initialize all providers.

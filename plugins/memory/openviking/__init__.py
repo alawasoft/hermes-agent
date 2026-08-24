@@ -26,13 +26,18 @@ Capabilities:
 from __future__ import annotations
 
 import atexit
+import contextvars
 import errno
+import hashlib
+import html
 import json
 import logging
 import math
 import mimetypes
 import os
 import re
+import sqlite3
+import signal
 import shutil
 import socket
 import stat
@@ -40,6 +45,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 import zipfile
 from dataclasses import dataclass, replace
@@ -90,8 +96,105 @@ _DEFAULT_SESSION_START_MEMORY_ENABLED = True
 _DEFAULT_RECALL_TIMEOUT_SECONDS = 4.0
 _DEFAULT_RECALL_REQUEST_TIMEOUT_SECONDS = 3.0
 _DEFAULT_RECALL_FULL_READ_LIMIT = 2
-_RECALL_QUERY_MIN_CHARS = 5
 _RECALL_MIN_TIMEOUT_SECONDS = 0.05
+_RECALL_CONFIG_DISCOVERY_TIMEOUT_SECONDS = 0.25
+_RECALL_ISOLATION_GATE = threading.BoundedSemaphore(1)
+_TRANSACTION_CLIENT: contextvars.ContextVar[Optional["_VikingClient"]] = (
+    contextvars.ContextVar("openviking_transaction_client", default=None)
+)
+_TRANSACTION_SNAPSHOT: contextvars.ContextVar[
+    Optional[tuple[str, str, str, str, str]]
+] = contextvars.ContextVar("openviking_transaction_snapshot", default=None)
+_TRANSACTION_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "openviking_transaction_session_id", default=""
+)
+# Tokens that carry only conversational structure or point back to prior
+# context. Automatic recall must not run context-free search when these are the
+# only signals: doing so turns vague follow-ups such as "is it relevant?" into
+# broad, unrelated memory injections. Explicit viking_search remains available
+# when deep/session-aware retrieval is actually wanted.
+_RECALL_CONTEXT_ONLY_TOKENS = frozenset({
+    "about", "above", "again", "also", "am", "an", "and", "any", "anything", "are", "as", "at",
+    "be", "been", "being", "but", "by", "can", "check", "clarify", "continue", "could", "current",
+    "details", "did", "do", "does", "earlier", "elaborate", "else", "explain", "expand",
+    "fine", "for", "former", "from", "give", "go", "had", "happen", "happened", "has",
+    "have", "he", "help", "her", "here", "him", "how", "if", "in", "into", "is", "issue",
+    "everything", "good", "got", "happening", "it", "its", "know", "latest", "latter", "let", "looks",
+    "me", "more", "my", "next", "now", "of", "ok", "okay",
+    "on", "one", "ones", "or", "our", "please", "previous", "problem", "progress", "really", "recall",
+    "relevant", "related", "result", "results", "right", "same", "say", "she", "should", "show", "so",
+    "status", "still", "summarize", "summary", "sure", "tell", "than", "thank", "thanks", "that", "the", "their", "them",
+    "then", "there", "these", "they", "thing", "things", "this", "those", "to", "update", "us", "very",
+    "was", "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "work", "working",
+    "would", "you", "your", "much", "fresh", "news", "since",
+    "absolutely", "completed", "developments", "notable", "perfect", "recently", "sounds",
+    "successfully", "task", "fixed", "ready", "done", "finished",
+    "remaining", "problems", "address",
+    # Common context-only words in languages this deployment regularly sees.
+    "adakah", "apa", "bagaimana", "baik", "bila", "boleh", "dengan", "ia", "ini", "itu", "kenapa",
+    "lagi", "mana", "masih", "relevan", "siapa", "tolong", "terima", "kasih", "banyak",
+    "dime", "es", "eso", "esto", "explica", "funcionando", "funcionó", "más", "qué", "relevante", "sigue",
+    "ce", "est", "marche", "pertinent", "ça",
+    "das", "ist",
+    "berfungsi",
+    "هل", "هذا", "مناسب",
+    "что", "насчёт", "этого", "это", "этот", "тот", "подробнее", "продолжай",
+    "объясни", "актуально",
+})
+_RECALL_CONTEXT_ONLY_PHRASES = frozenset({
+    "这相关吗",
+    "這相關嗎",
+    "请问这相关吗",
+    "它相关吗",
+    "这个有用吗",
+    "可以吗",
+    "再解释一下",
+    "请继续说",
+    "请继续解释",
+    "进展如何",
+    "有进展吗",
+    "做好了吗",
+    "弄好了吗",
+    "现在弄好了吗",
+    "最近进度怎么样",
+    "弄好了嗎",
+    "谢谢你",
+    "謝謝你",
+    "進捗は",
+    "それは関連していますか",
+    "esrelevante",
+    "quéfuncionóeso",
+    "чтонасчётэтого",
+    "adakahiarelevan",
+    "adakahituberfungsi",
+    "estcepertinent",
+    "istdasrelevant",
+})
+_RECALL_TOPIC_BEARING_SCAFFOLDS = (
+    frozenset({"completed", "task", "successfully"}),
+    frozenset({"absolutely", "sounds", "perfect"}),
+    frozenset({"notable", "developments", "recently"}),
+)
+_RECALL_CONTEXT_ONLY_HAN_CHARS = frozenset(
+    "这這那它其请請問问再解释解釋一下相关相關關聯関連吗嗎呢个個什么什麼怎么怎麼如何继续繼續"
+    "说說讲講有用可以完成工作了谢谢謝弄好搞定麻烦煩能不帮幫我查"
+)
+_RECALL_CONTEXT_ONLY_HAN_TERMS = (
+    "最近", "目前", "当前", "當前", "进度", "進度", "状态", "狀態",
+    "情况", "情況", "怎么样", "怎麼樣", "如何", "有进展", "有進展",
+    "最新", "消息", "最新消息",
+)
+_RECALL_CJK_NGRAM_SIZES = (2, 3, 4)
+_RECALL_STRUCTURAL_URI_LEAVES = frozenset({
+    "user", "default", "peers", "memories", "resources", "skills", "sessions",
+    "profile", "preferences", "entities", "events", "cases", "patterns",
+})
+_RECALL_QUERY_MATCH_CHARS = 2048
+_RECALL_CANDIDATE_MATCH_CHARS = 8192
+_RECALL_CANDIDATE_URI_CHARS = 2048
+_RECALL_CATEGORY_CHARS = 128
+_RECALL_QUERY_TOKEN_SCAN_LIMIT = 128
+_RECALL_CANDIDATE_TOKEN_SCAN_LIMIT = 512
 _READ_BATCH_LIMIT = 3
 _READ_BATCH_FULL_LIMIT = 2500
 _PROFILE_URI = "viking://user/memories/profile.md"
@@ -103,6 +206,123 @@ _SESSION_START_LIST_PARAMS = {
     "abs_limit": 512,
     "node_limit": 512,
 }
+_SESSION_START_LIST_SCAN_LIMIT = 512
+_SESSION_START_LIST_NAME_CHARS = 512
+_SESSION_START_LIST_ABSTRACT_CHARS = 1000
+
+
+class _RecallCandidate(dict):
+    """Selected result with non-serialized admission evidence metadata."""
+
+    __slots__ = ("admitting_tokens",)
+
+
+def _is_han_codepoint(ch: str) -> bool:
+    value = ord(ch)
+    return any(start <= value <= end for start, end in (
+        (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF),
+        (0x20000, 0x2A6DF), (0x2A700, 0x2B73F), (0x2B740, 0x2B81F),
+        (0x2B820, 0x2CEAF), (0x2CEB0, 0x2EBEF), (0x30000, 0x3134F),
+        (0x31350, 0x323AF),
+    ))
+
+
+def _run_isolated_until_deadline(operation, deadline: float):
+    """Bound pure work with at most one still-running daemon worker."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("OpenViking recall deadline exhausted")
+    if not _RECALL_ISOLATION_GATE.acquire(blocking=False):
+        raise TimeoutError("OpenViking recall isolation worker is busy")
+    completed = threading.Event()
+    outcome: List[Any] = []
+    caller_context = contextvars.copy_context()
+
+    def _worker() -> None:
+        try:
+            outcome.append((True, caller_context.run(operation)))
+        except BaseException as exc:
+            outcome.append((False, exc))
+        finally:
+            _RECALL_ISOLATION_GATE.release()
+            completed.set()
+
+    worker = threading.Thread(
+        target=_worker, daemon=True, name="openviking-recall-pure"
+    )
+    try:
+        worker.start()
+    except BaseException:
+        _RECALL_ISOLATION_GATE.release()
+        raise
+    if not completed.wait(remaining):
+        raise TimeoutError("OpenViking recall deadline exhausted")
+    succeeded, value = outcome[0]
+    if not succeeded:
+        raise value
+    return value
+
+
+def _recall_lexical_char_class(ch: str) -> str:
+    if unicodedata.category(ch).startswith("M"):
+        return "mark"
+    if _is_han_codepoint(ch):
+        return "han"
+    if ch.isalnum() or ch == "_":
+        return "word"
+    return ""
+
+
+def _bounded_unicode_prefix(text: str, max_chars: int) -> str:
+    """Cut only at a lexical boundary; drop any partial trailing run."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    prefix = text[:max_chars]
+    next_char = text[max_chars]
+
+    next_class = _recall_lexical_char_class(next_char)
+    previous_class = _recall_lexical_char_class(prefix[-1]) if prefix else ""
+    if next_class == "mark" or (
+        next_class and previous_class and next_class == previous_class
+    ):
+        cut_class = previous_class
+        while prefix:
+            current_class = _recall_lexical_char_class(prefix[-1])
+            if current_class not in {cut_class, "mark"}:
+                break
+            prefix = prefix[:-1]
+    return prefix
+
+
+def _bounded_unicode_suffix(text: str, max_chars: int) -> str:
+    """Return a suffix starting only at a complete lexical boundary."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    start = len(text) - max_chars
+    tail = text[start:]
+    previous = text[start - 1]
+    previous_class = _recall_lexical_char_class(previous)
+    if tail and previous_class and _recall_lexical_char_class(tail[0]) in {
+        previous_class, "mark"
+    }:
+        while tail and _recall_lexical_char_class(tail[0]) in {
+            previous_class, "mark"
+        }:
+            tail = tail[1:]
+    return tail
+
+
+def _bounded_unicode_head_tail(text: str, edge_chars: int) -> str:
+    """Bound long content to complete lexical head/tail edge fragments."""
+    if len(text) <= edge_chars * 2:
+        return text
+    head = _bounded_unicode_prefix(text, edge_chars)
+    tail = _bounded_unicode_suffix(text, edge_chars)
+    return f"{head}\n…\n{tail}"
 
 # Maps the viking_remember `category` enum to a viking:// subdirectory.
 # Keep in sync with REMEMBER_SCHEMA.parameters.properties.category.enum.
@@ -296,8 +516,14 @@ class _VikingClient:
         # Account/user are local/trusted-mode tenant identity. API-key requests
         # omit these headers by default; trusted-mode retry may send them only
         # after OpenViking explicitly asks for asserted tenant identity.
-        self._account = account or os.environ.get("OPENVIKING_ACCOUNT", "default")
-        self._user = user or os.environ.get("OPENVIKING_USER", "default")
+        self._account = (
+            os.environ.get("OPENVIKING_ACCOUNT", "default")
+            if account is None else account
+        )
+        self._user = (
+            os.environ.get("OPENVIKING_USER", "default")
+            if user is None else user
+        )
         self._agent = agent if agent is not None else os.environ.get("OPENVIKING_AGENT", _DEFAULT_AGENT)
         self._httpx = _get_httpx()
         if self._httpx is None:
@@ -394,28 +620,46 @@ class _VikingClient:
             return {}
         return data
 
+    @staticmethod
+    def _bounded_request_timeout(timeout: float, deadline: Optional[float]) -> float:
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= _RECALL_MIN_TIMEOUT_SECONDS:
+            raise TimeoutError("OpenViking request deadline exhausted")
+        return min(timeout, remaining)
+
     def get(self, path: str, **kwargs) -> dict:
         timeout = kwargs.pop("timeout", _TIMEOUT)
+        deadline = kwargs.pop("deadline", None)
         return self._send_with_trusted_identity_retry(
             lambda headers: self._httpx.get(
-                self._url(path), headers=headers, timeout=timeout, **kwargs
+                self._url(path),
+                headers=headers,
+                timeout=self._bounded_request_timeout(timeout, deadline),
+                **kwargs,
             )
         )
 
     def post(self, path: str, payload: dict = None, **kwargs) -> dict:
         timeout = kwargs.pop("timeout", _TIMEOUT)
+        deadline = kwargs.pop("deadline", None)
         return self._send_with_trusted_identity_retry(
             lambda headers: self._httpx.post(
                 self._url(path), json=payload or {}, headers=headers,
-                timeout=timeout, **kwargs
+                timeout=self._bounded_request_timeout(timeout, deadline), **kwargs
             )
         )
 
     def delete(self, path: str, **kwargs) -> dict:
         timeout = kwargs.pop("timeout", _TIMEOUT)
+        deadline = kwargs.pop("deadline", None)
         return self._send_with_trusted_identity_retry(
             lambda headers: self._httpx.delete(
-                self._url(path), headers=headers, timeout=timeout, **kwargs
+                self._url(path),
+                headers=headers,
+                timeout=self._bounded_request_timeout(timeout, deadline),
+                **kwargs,
             )
         )
 
@@ -445,14 +689,28 @@ class _VikingClient:
         except Exception:
             return False
 
-    def _anonymous_json(self, path: str) -> dict:
+    def _anonymous_json(
+        self,
+        path: str,
+        *,
+        timeout: float = 3.0,
+        deadline: Optional[float] = None,
+    ) -> dict:
         """Probe server identity without disclosing credentials or tenant IDs."""
         resp = self._httpx.get(
-            self._url(path), headers={"Accept": "application/json"}, timeout=3.0
+            self._url(path),
+            headers={"Accept": "application/json"},
+            timeout=self._bounded_request_timeout(timeout, deadline),
         )
         return self._parse_response(resp)
 
-    def _authenticated_json(self, path: str) -> dict:
+    def _authenticated_json(
+        self,
+        path: str,
+        *,
+        timeout: float = 3.0,
+        deadline: Optional[float] = None,
+    ) -> dict:
         """JSON GET with the configured API key (no tenant headers).
 
         Used only after an anonymous probe is rejected for missing auth, so we
@@ -461,7 +719,9 @@ class _VikingClient:
         """
         headers = self._headers(include_tenant=False)
         resp = self._httpx.get(
-            self._url(path), headers=headers, timeout=3.0
+            self._url(path),
+            headers=headers,
+            timeout=self._bounded_request_timeout(timeout, deadline),
         )
         return self._parse_response(resp)
 
@@ -470,7 +730,12 @@ class _VikingClient:
         """True when /health rejected the anonymous probe for auth reasons."""
         return _status_code_from_error(exc) in {401, 403}
 
-    def health_payload(self) -> dict:
+    def health_payload(
+        self,
+        *,
+        timeout: float = 3.0,
+        deadline: Optional[float] = None,
+    ) -> dict:
         """Fetch ``GET /health``.
 
         Prefer an anonymous probe so credentials are never sent to an unknown
@@ -480,14 +745,23 @@ class _VikingClient:
         so automatic memory mirroring is not silently disabled (#78410).
         """
         try:
-            return self._anonymous_json("/health")
+            return self._anonymous_json("/health", timeout=timeout, deadline=deadline)
         except _OpenVikingHTTPError as exc:
             if not self._api_key or not self._health_requires_credentials(exc):
                 raise
-            return self._authenticated_json("/health")
+            return self._authenticated_json(
+                "/health", timeout=timeout, deadline=deadline
+            )
 
-    def openapi_payload(self) -> dict:
-        return self._anonymous_json("/openapi.json")
+    def openapi_payload(
+        self,
+        *,
+        timeout: float = 3.0,
+        deadline: Optional[float] = None,
+    ) -> dict:
+        return self._anonymous_json(
+            "/openapi.json", timeout=timeout, deadline=deadline
+        )
 
     def validate_auth(self) -> dict:
         """Validate authenticated OpenViking access without mutating state."""
@@ -976,9 +1250,17 @@ def _is_openviking_openapi_payload(payload: Any) -> bool:
     return isinstance(info, dict) and info.get("title") == "OpenViking API"
 
 
-def _probe_openviking_identity(client: _VikingClient) -> tuple[str, Any]:
+def _probe_openviking_identity(
+    client: _VikingClient,
+    *,
+    deadline: Optional[float] = None,
+) -> tuple[str, Any]:
     """Identify modern or legacy OpenViking before any authenticated request."""
-    health = client.health_payload()
+    health = (
+        client.health_payload(deadline=deadline)
+        if deadline is not None
+        else client.health_payload()
+    )
     if isinstance(health, dict) and health.get("healthy") is False:
         return _OPENVIKING_IDENTITY_UNHEALTHY, health
     if _is_openviking_health_payload(health):
@@ -987,7 +1269,13 @@ def _probe_openviking_identity(client: _VikingClient) -> tuple[str, Any]:
         return _OPENVIKING_IDENTITY_INVALID, health
 
     try:
-        openapi = client.openapi_payload()
+        openapi = (
+            client.openapi_payload(deadline=deadline)
+            if deadline is not None
+            else client.openapi_payload()
+        )
+    except TimeoutError:
+        raise
     except Exception:
         logger.debug("Legacy OpenViking OpenAPI identity probe failed", exc_info=True)
         return _OPENVIKING_IDENTITY_LEGACY_UNVERIFIED, health
@@ -1523,7 +1811,35 @@ def _local_listener_suffix(endpoint: str) -> str:
     return f" The listener on {host}:{port} is {_describe_local_port_listener(host, port)}."
 
 
-def _start_local_openviking_server(endpoint: str) -> tuple[str, str]:
+def _terminate_local_openviking_process(process: Any) -> None:
+    """Terminate and reap only a server process started by this provider."""
+    if process is None:
+        return
+    try:
+        if os.name != "nt" and isinstance(getattr(process, "pid", None), int):
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+        process.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        if os.name != "nt" and isinstance(getattr(process, "pid", None), int):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+        process.wait(timeout=2.0)
+    except Exception:
+        logger.debug("Could not terminate stale OpenViking autostart", exc_info=True)
+
+
+def _start_local_openviking_server(
+    endpoint: str,
+    *,
+    should_abort=None,
+    on_started=None,
+) -> tuple[str, str]:
     try:
         host, port = _local_openviking_bind(endpoint)
     except ValueError as e:
@@ -1548,6 +1864,8 @@ def _start_local_openviking_server(endpoint: str) -> tuple[str, str]:
         )
     log_path = _openviking_server_log_path()
     try:
+        if should_abort is not None and should_abort():
+            return _LOCAL_SERVER_FAILED, "OpenViking autostart candidate became stale."
         log_path.parent.mkdir(parents=True, exist_ok=True)
         # Do not let the server child inherit this process's PYTHONPATH.
         # The Hermes Desktop backend can include the Hermes venv's
@@ -1562,7 +1880,7 @@ def _start_local_openviking_server(endpoint: str) -> tuple[str, str]:
         child_env = os.environ.copy()
         child_env.pop("PYTHONPATH", None)
         with log_path.open("ab") as log_file:
-            subprocess.Popen(
+            process = subprocess.Popen(
                 [server_cmd, "--host", host, "--port", str(port)],
                 stdout=log_file,
                 stderr=log_file,
@@ -1570,6 +1888,15 @@ def _start_local_openviking_server(endpoint: str) -> tuple[str, str]:
                 start_new_session=True,
                 env=child_env,
             )
+            if on_started is not None:
+                try:
+                    on_started(process)
+                except Exception:
+                    _terminate_local_openviking_process(process)
+                    raise
+            if should_abort is not None and should_abort():
+                _terminate_local_openviking_process(process)
+                return _LOCAL_SERVER_FAILED, "OpenViking autostart candidate became stale."
     except Exception as e:
         return _LOCAL_SERVER_FAILED, f"Could not start openviking-server: {e}"
     return (
@@ -1677,11 +2004,18 @@ def _runtime_openviking_timeout_message(endpoint: str) -> str:
     )
 
 
-def _classify_runtime_openviking_health(client: _VikingClient, endpoint: str) -> tuple[str, str]:
+def _classify_runtime_openviking_health(
+    client: _VikingClient,
+    endpoint: str,
+    *,
+    deadline: Optional[float] = None,
+) -> tuple[str, str]:
     """Classify runtime health without treating every false result as server absence."""
     try:
         if hasattr(client, "health_payload"):
-            identity, _health = _probe_openviking_identity(client)
+            identity, _health = _probe_openviking_identity(
+                client, deadline=deadline
+            )
             if identity == _OPENVIKING_IDENTITY_UNHEALTHY:
                 return (
                     "responded",
@@ -1703,6 +2037,8 @@ def _classify_runtime_openviking_health(client: _VikingClient, endpoint: str) ->
             )
         if client.health():
             return "healthy", ""
+    except TimeoutError:
+        raise
     except _OpenVikingHTTPError as e:
         return (
             "responded",
@@ -2253,11 +2589,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # of the turn counter and the session-id rotation must be atomic
         # against a concurrent increment. See hermes-agent#28296 review.
         self._session_state_lock = threading.Lock()
+        self._sync_reservation_condition = threading.Condition(self._session_state_lock)
+        self._sync_reservations: Dict[str, int] = {}
         # Commit only after session writes drain. The set is keyed by the sid
         # the writer is POSTing under (snapshotted at spawn), so on_session_end
         # / on_session_switch see every still-alive writer for that sid even
         # if later writes have replaced the latest-tracked thread.
         self._inflight_writers: Dict[str, Set[threading.Thread]] = {}
+        self._last_writer_by_sid: Dict[str, threading.Thread] = {}
         self._inflight_lock = threading.Lock()
         self._deferred_commit_sids: Set[str] = set()
         self._deferred_commit_threads: Set[threading.Thread] = set()
@@ -2280,7 +2619,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._failed_refresh: Optional[tuple] = None
         self._runtime_start_lock = threading.Lock()
         self._runtime_start_thread: Optional[threading.Thread] = None
+        self._candidate_autostart_thread: Optional[threading.Thread] = None
+        self._runtime_started_process: Optional[subprocess.Popen] = None
         self._runtime_start_pending = False
+        self._session_connection_snapshots: Dict[str, tuple] = {}
         self._memory_write_lock = threading.Lock()
         self._memory_write_threads: Set[threading.Thread] = set()
         self._profile_prefetched_sessions: Set[str] = set()
@@ -2557,10 +2899,18 @@ class OpenVikingMemoryProvider(MemoryProvider):
         if result:
             save_config(config)
 
+    def _release_runtime_started_process(self, *, terminate: bool) -> None:
+        with self._runtime_start_lock:
+            process = self._runtime_started_process
+            self._runtime_started_process = None
+        if terminate:
+            _terminate_local_openviking_process(process)
+
     def _start_runtime_openviking_waiter(
         self,
         *,
         endpoint: str,
+        settings_key: Optional[tuple] = None,
         status_callback=None,
         warning_callback=None,
     ) -> None:
@@ -2568,32 +2918,61 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # ownership is reserved with _runtime_start_pending before callbacks run.
         if self._runtime_start_thread and self._runtime_start_thread.is_alive():
             return
+        caller_context = contextvars.copy_context()
         self._runtime_start_thread = threading.Thread(
-            target=self._finish_runtime_openviking_start,
+            target=caller_context.run,
+            args=(self._finish_runtime_openviking_start,),
             kwargs={
                 "endpoint": endpoint,
+                "settings_key": settings_key,
                 "status_callback": status_callback,
                 "warning_callback": warning_callback,
             },
             daemon=True,
             name="openviking-runtime-start",
         )
-        self._runtime_start_thread.start()
+        try:
+            self._runtime_start_thread.start()
+        except BaseException:
+            self._runtime_start_thread = None
+            self._runtime_start_pending = False
+            process = self._runtime_started_process
+            self._runtime_started_process = None
+            _terminate_local_openviking_process(process)
+            raise
 
     def _finish_runtime_openviking_start(
         self,
         *,
         endpoint: Optional[str] = None,
+        settings_key: Optional[tuple] = None,
         status_callback=None,
         warning_callback=None,
     ) -> None:
-        endpoint = endpoint or self._endpoint
+        endpoint = str(endpoint or (settings_key[0] if settings_key else self._endpoint))
+
+        def _candidate_is_stale() -> bool:
+            if self._shutting_down:
+                return True
+            if settings_key is None:
+                return self._endpoint != endpoint
+            try:
+                current = _resolve_connection_settings(_load_hermes_openviking_config())
+            except Exception:
+                return True
+            current_key = (
+                current["endpoint"], current["api_key"], current["account"],
+                current["user"], current["agent"],
+            )
+            return current_key != settings_key
+
         if not _wait_for_openviking_health(
             endpoint,
             timeout_seconds=_LOCAL_OPENVIKING_AUTOSTART_TIMEOUT,
-            should_stop=lambda: self._shutting_down or self._endpoint != endpoint,
+            should_stop=_candidate_is_stale,
         ):
-            if self._shutting_down or self._endpoint != endpoint:
+            self._release_runtime_started_process(terminate=True)
+            if _candidate_is_stale():
                 return
             _emit_runtime_warning(
                 _runtime_openviking_timeout_message(endpoint),
@@ -2604,18 +2983,24 @@ class OpenVikingMemoryProvider(MemoryProvider):
         warning_message = ""
         status_message = ""
         with self._client_refresh_lock:
-            if self._shutting_down or self._endpoint != endpoint:
+            if _candidate_is_stale():
+                self._release_runtime_started_process(terminate=True)
                 return
+            candidate_settings = settings_key or (
+                endpoint, self._api_key, self._account, self._user, self._agent,
+            )
+            _, api_key, account, user, agent = candidate_settings
             try:
                 client = _VikingClient(
                     endpoint,
-                    self._api_key,
-                    account=self._account,
-                    user=self._user,
-                    agent=self._agent,
+                    api_key,
+                    account=account,
+                    user=user,
+                    agent=agent,
                 )
                 healthy = client.health()
-                if self._shutting_down or self._endpoint != endpoint:
+                if _candidate_is_stale():
+                    self._release_runtime_started_process(terminate=True)
                     return
                 if not healthy:
                     warning_message = (
@@ -2624,16 +3009,20 @@ class OpenVikingMemoryProvider(MemoryProvider):
                         "the config changes."
                     )
                 else:
+                    self._endpoint = endpoint
+                    self._api_key = api_key
+                    self._account = account
+                    self._user = user
+                    self._agent = agent
                     self._client = client
-                    self._conn_snapshot = (
-                        endpoint, self._api_key, self._account, self._user, self._agent,
-                    )
+                    self._conn_snapshot = candidate_settings
                     self._failed_refresh = None
                     status_message = (
                         f"Local OpenViking server at {endpoint} is reachable; "
                         "OpenViking memory is active for later turns."
                     )
             except ImportError:
+                self._release_runtime_started_process(terminate=True)
                 logger.warning("httpx not installed — OpenViking plugin disabled")
                 return
             except Exception as e:
@@ -2644,12 +3033,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 )
 
         if warning_message:
+            self._release_runtime_started_process(terminate=True)
             _emit_runtime_warning(
                 warning_message,
                 warning_callback,
             )
             return
         if status_message:
+            self._release_runtime_started_process(terminate=False)
             # Client attached: recover orphaned sessions outside the refresh
             # lock (network I/O), then announce.
             self._recover_pending_sessions()
@@ -2658,10 +3049,35 @@ class OpenVikingMemoryProvider(MemoryProvider):
     def _handle_runtime_openviking_unreachable(
         self,
         *,
+        endpoint: Optional[str] = None,
+        settings_key: Optional[tuple] = None,
+        preserve_published: bool = False,
         status_callback=None,
         warning_callback=None,
     ) -> None:
-        endpoint = self._endpoint
+        endpoint = str(endpoint or self._endpoint)
+
+        def _candidate_is_stale() -> bool:
+            if self._shutting_down:
+                return True
+            if settings_key is None:
+                return self._endpoint != endpoint
+            try:
+                current = _resolve_connection_settings(
+                    _load_hermes_openviking_config()
+                )
+            except Exception:
+                return True
+            return (
+                current["endpoint"],
+                current["api_key"],
+                current["account"],
+                current["user"],
+                current["agent"],
+            ) != settings_key
+
+        if _candidate_is_stale():
+            return
         if not _is_local_openviking_url(endpoint):
             _emit_runtime_warning(
                 f"Remote OpenViking server at {endpoint} is not reachable. "
@@ -2670,7 +3086,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 "Check the configured endpoint and network connectivity.",
                 warning_callback,
             )
-            self._client = None
+            if not preserve_published:
+                self._client = None
             return
 
         warning_message = ""
@@ -2682,21 +3099,31 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 or self._runtime_start_pending
                 or (self._runtime_start_thread and self._runtime_start_thread.is_alive())
             ):
-                self._client = None
+                if not preserve_published:
+                    self._client = None
                 return
 
             self._runtime_start_pending = True
-            start_state, start_message = _start_local_openviking_server(endpoint)
+            start_state, start_message = _start_local_openviking_server(
+                endpoint,
+                should_abort=_candidate_is_stale,
+                on_started=lambda process: setattr(
+                    self, "_runtime_started_process", process
+                ),
+            )
             if start_state != _LOCAL_SERVER_STARTED:
+                self._runtime_started_process = None
                 self._runtime_start_pending = False
                 warning_message = (
                     f"Local OpenViking server at {endpoint} is not reachable. {start_message} "
                     "OpenViking memory is temporarily unavailable; Hermes will retry on a later access or when "
                     "the config changes."
                 )
-                self._client = None
+                if not preserve_published:
+                    self._client = None
             else:
-                self._client = None
+                if not preserve_published:
+                    self._client = None
                 status_message = (
                     f"{start_message} OpenViking memory is starting in the background and will attach when ready."
                 )
@@ -2714,12 +3141,43 @@ class OpenVikingMemoryProvider(MemoryProvider):
             with self._runtime_start_lock:
                 self._runtime_start_pending = False
                 if self._shutting_down:
+                    process = self._runtime_started_process
+                    self._runtime_started_process = None
+                    _terminate_local_openviking_process(process)
                     return
                 self._start_runtime_openviking_waiter(
                     endpoint=endpoint,
+                    settings_key=settings_key,
                     status_callback=status_callback,
                     warning_callback=warning_callback,
                 )
+
+    def _persisted_session_start_context_exists(self, session_id: str) -> bool:
+        """Check the live transcript for an already-persisted start sidecar."""
+        sid = str(session_id or "").strip()
+        if not sid or not self._hermes_home:
+            return False
+        db_path = Path(self._hermes_home) / "state.db"
+        if not db_path.is_file():
+            return False
+        try:
+            with sqlite3.connect(str(db_path), timeout=0.25) as connection:
+                row = connection.execute(
+                    "SELECT 1 FROM messages "
+                    "WHERE session_id = ? AND active = 1 AND api_content IS NOT NULL "
+                    "AND (instr(api_content, '<user-profile uri=\"viking://') > 0 "
+                    "OR instr(api_content, '<available-memories>') > 0) "
+                    "LIMIT 1",
+                    (sid,),
+                ).fetchone()
+            return row is not None
+        except Exception as exc:
+            logger.debug(
+                "Could not inspect persisted OpenViking session-start state for %s: %s",
+                sid,
+                exc,
+            )
+            return False
 
     def initialize(self, session_id: str, **kwargs) -> None:
         warning_callback = (
@@ -2766,6 +3224,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
         self._hermes_home = hermes_home
         self._acquire_run_lock()
         self._profile_prefetched_sessions.clear()
+        if self._persisted_session_start_context_exists(session_id):
+            self._profile_prefetched_sessions.add(session_id)
 
         if connection_error:
             self._failed_refresh = (
@@ -2790,6 +3250,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 )
                 if health_state == "unreachable":
                     self._handle_runtime_openviking_unreachable(
+                        endpoint=self._endpoint,
+                        settings_key=(
+                            self._endpoint,
+                            self._api_key,
+                            self._account,
+                            self._user,
+                            self._agent,
+                        ),
                         status_callback=status_callback,
                         warning_callback=warning_callback,
                     )
@@ -2814,7 +3282,11 @@ class OpenVikingMemoryProvider(MemoryProvider):
         global _last_active_provider
         _last_active_provider = self
 
-    def _ensure_client(self) -> Optional["_VikingClient"]:
+    def _ensure_client(
+        self,
+        *,
+        deadline: Optional[float] = None,
+    ) -> Optional["_VikingClient"]:
         """Return the active client, rebuilding it if the resolved config changed.
 
         ``/reload`` only refreshes ``os.environ`` — the existing provider
@@ -2827,22 +3299,60 @@ class OpenVikingMemoryProvider(MemoryProvider):
         changed; otherwise reuse the cached client so the hot path stays at one
         dict comparison with zero network calls.
         """
-        # Before initialize() runs there is no env baseline to refresh against;
-        # return whatever client the caller wired up (matches legacy behavior).
-        if not self._env_refresh_enabled:
-            return self._client
+        client, _snapshot = self._ensure_client_state(deadline=deadline)
+        return client
 
-        with self._client_refresh_lock:
-            return self._ensure_client_locked()
+    def _ensure_client_state(
+        self,
+        *,
+        deadline: Optional[float] = None,
+    ) -> tuple[Optional["_VikingClient"], Optional[tuple[str, str, str, str, str]]]:
+        """Capture the published client and its exact identity atomically."""
+        if deadline is None:
+            acquired = self._client_refresh_lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= _RECALL_MIN_TIMEOUT_SECONDS:
+                return None, None
+            acquired = self._client_refresh_lock.acquire(timeout=remaining)
+        if not acquired:
+            return None, None
+        try:
+            if self._env_refresh_enabled:
+                client = self._ensure_client_locked(deadline=deadline)
+            else:
+                client = self._client
+            snapshot = self._conn_snapshot
+            if client is not None and snapshot is None:
+                snapshot = (
+                    self._endpoint,
+                    self._api_key,
+                    self._account,
+                    self._user,
+                    self._agent,
+                )
+            return client, snapshot
+        finally:
+            self._client_refresh_lock.release()
 
-    def _ensure_client_locked(self) -> Optional["_VikingClient"]:
+    def _ensure_client_locked(
+        self,
+        *,
+        deadline: Optional[float] = None,
+    ) -> Optional["_VikingClient"]:
         """Resolve and publish one client/config state under the refresh lock."""
         if self._shutting_down:
             self._client = None
             return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
 
         try:
-            settings = _resolve_connection_settings(_load_hermes_openviking_config())
+            resolve = lambda: _resolve_connection_settings(_load_hermes_openviking_config())
+            settings = (_run_isolated_until_deadline(resolve, deadline)
+                        if deadline is not None else resolve())
+        except TimeoutError:
+            return None
         except _OpenVikingEndpointError as exc:
             failed_key = ("invalid-endpoint", str(exc))
             failed = self._failed_refresh
@@ -2852,7 +3362,6 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 and time.monotonic() - failed[1] < _FAILED_CONFIG_RETRY_COOLDOWN_SECONDS
             )
             self._failed_refresh = (failed_key, time.monotonic())
-            self._client = None
             if should_warn:
                 logger.warning(
                     "%s OpenViking memory is temporarily unavailable; correct the endpoint "
@@ -2866,6 +3375,18 @@ class OpenVikingMemoryProvider(MemoryProvider):
         user = settings["user"]
         agent = settings["agent"]
         settings_key = (endpoint, api_key, account, user, agent)
+
+        # Failed candidate identities are cooled down independently of the
+        # currently published healthy identity. Transactional publication
+        # deliberately leaves the old identity unchanged.
+        failed = self._failed_refresh
+        if failed is not None:
+            failed_key, failed_at = failed
+            if (
+                failed_key == settings_key
+                and time.monotonic() - failed_at < _FAILED_CONFIG_RETRY_COOLDOWN_SECONDS
+            ):
+                return None
 
         config_unchanged = (
             endpoint == getattr(self, "_endpoint", None)
@@ -2896,12 +3417,6 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 ):
                     return None
 
-        self._endpoint = endpoint
-        self._api_key = api_key
-        self._account = account
-        self._user = user
-        self._agent = agent
-
         try:
             client = _VikingClient(
                 endpoint, api_key, account=account, user=user, agent=agent,
@@ -2911,8 +3426,22 @@ class OpenVikingMemoryProvider(MemoryProvider):
             self._client = None
             return None
 
-        health_state, health_message = _classify_runtime_openviking_health(client, endpoint)
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        try:
+            classify = lambda: _classify_runtime_openviking_health(
+                client, endpoint, deadline=deadline)
+            health_state, health_message = (
+                _run_isolated_until_deadline(classify, deadline)
+                if deadline is not None else classify())
+        except TimeoutError:
+            return None
         if health_state == "healthy":
+            self._endpoint = endpoint
+            self._api_key = api_key
+            self._account = account
+            self._user = user
+            self._agent = agent
             self._client = client
             self._conn_snapshot = settings_key
             self._failed_refresh = None
@@ -2925,8 +3454,31 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 health_message,
             )
         else:  # unreachable
-            self._handle_runtime_openviking_unreachable()
-        self._client = None
+            unreachable_kwargs = {
+                "endpoint": endpoint,
+                "settings_key": settings_key,
+                "preserve_published": True,
+            }
+            if deadline is None:
+                self._handle_runtime_openviking_unreachable(**unreachable_kwargs)
+            else:
+                with self._runtime_start_lock:
+                    candidate_thread = self._candidate_autostart_thread
+                    if candidate_thread is None or not candidate_thread.is_alive():
+                        caller_context = contextvars.copy_context()
+                        candidate_thread = threading.Thread(
+                            target=caller_context.run,
+                            args=(self._handle_runtime_openviking_unreachable,),
+                            kwargs=unreachable_kwargs,
+                            daemon=True,
+                            name="openviking-candidate-autostart",
+                        )
+                        self._candidate_autostart_thread = candidate_thread
+                        try:
+                            candidate_thread.start()
+                        except BaseException:
+                            self._candidate_autostart_thread = None
+                            raise
         return None
 
     def system_prompt_block(self) -> str:
@@ -2935,7 +3487,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # Provide brief info about the knowledge base
         try:
             # Check what's in the knowledge base via a root listing
-            resp = self._client.get("/api/v1/fs/ls", params={"uri": "viking://"})
+            resp = self._transaction_client().get("/api/v1/fs/ls", params={"uri": "viking://"})
             result = resp.get("result", [])
             children = len(result) if isinstance(result, list) else 0
             if children == 0:
@@ -2979,19 +3531,43 @@ class OpenVikingMemoryProvider(MemoryProvider):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         """Return recall context for this query/session."""
-        query_text = _derive_openviking_user_text(query).strip()
-        if not self._ensure_client():
+        started = time.monotonic()
+        try:
+            cfg = _run_isolated_until_deadline(
+                self._prefetch_config,
+                started + _RECALL_CONFIG_DISCOVERY_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            return ""
+        deadline = started + cfg["timeout_seconds"]
+        raw_query = self._bounded_automatic_query(query)
+        query_text = self._bounded_automatic_query(
+            _derive_openviking_user_text(raw_query)
+        )
+        effective_session_id = str(session_id or self._session_id or "").strip()
+        client = self._client_for_session_transaction(
+            effective_session_id,
+            deadline=deadline,
+        )
+        if client is None:
             return ""
 
-        effective_session_id = str(session_id or self._session_id or "").strip()
         parts: List[str] = []
-        session_memory = self._session_start_memory_context(effective_session_id)
+        session_memory = self._session_start_memory_context(
+            effective_session_id,
+            client=client,
+            deadline=deadline,
+            cfg=cfg,
+        )
         if session_memory:
             parts.append(session_memory)
-        if len(query_text) >= _RECALL_QUERY_MIN_CHARS:
+        if query_text:
             result = self._search_prefetch_context(
                 query_text,
                 session_id=effective_session_id,
+                client=client,
+                deadline=deadline,
+                cfg=cfg,
             )
             if result:
                 parts.append(result)
@@ -3010,59 +3586,50 @@ class OpenVikingMemoryProvider(MemoryProvider):
     def _post_prefetch_search(
         client: _VikingClient,
         query: str,
-        session_id: str,
         *,
         limit: int,
         context_type: str | List[str],
         deadline: float,
         request_timeout: float,
     ) -> dict:
-        base_payload = {
+        """Run the bounded, context-free route used by automatic recall.
+
+        Session-aware ``/search/search`` is intentionally reserved for the
+        explicit deep-search tool. It can outlive a client timeout server-side,
+        while turn-start recall has a four-second total budget. Trying it first
+        made topical prompts silently lose all recall before ``/search/find``
+        could run.
+        """
+        payload = {
             "query": query,
             "limit": limit,
             "score_threshold": 0,
             "context_type": context_type,
         }
-        if session_id:
-            try:
-                timeout = OpenVikingMemoryProvider._remaining_recall_timeout(
-                    deadline,
-                    request_timeout,
-                )
-                return client.post(
-                    "/api/v1/search/search",
-                    {**base_payload, "session_id": session_id},
-                    timeout=timeout,
-                )
-            except TimeoutError:
-                raise
-            except Exception as e:
-                logger.debug(
-                    "OpenViking session-aware prefetch failed, "
-                    "falling back to search/find: %s",
-                    e,
-                )
         timeout = OpenVikingMemoryProvider._remaining_recall_timeout(
             deadline,
             request_timeout,
         )
-        return client.post("/api/v1/search/find", base_payload, timeout=timeout)
+        return client.post(
+            "/api/v1/search/find",
+            payload,
+            timeout=timeout,
+            deadline=deadline,
+        )
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         """OpenViking recall is current-query only; post-turn warming is unused."""
         return
 
     def _spawn_writer(self, sid: str, target: Callable[[], None], name: str) -> None:
-        """Spawn a daemon writer tracked in _inflight_writers[sid].
-
-        Tracking is keyed by sid (not by a single latest-thread slot) so that
-        on_session_end / on_session_switch can drain every still-alive writer
-        for the session being committed.
-        """
+        """Spawn one per-session ordered daemon writer."""
         holder: List[threading.Thread] = []
+        predecessor: Optional[threading.Thread] = None
 
         def _wrapped():
             try:
+                if predecessor is not None:
+                    predecessor.join()
                 target()
             finally:
                 with self._inflight_lock:
@@ -3071,12 +3638,31 @@ class OpenVikingMemoryProvider(MemoryProvider):
                         workers.discard(holder[0])
                         if not workers:
                             self._inflight_writers.pop(sid, None)
+                    if self._last_writer_by_sid.get(sid) is holder[0]:
+                        self._last_writer_by_sid.pop(sid, None)
 
         thread = threading.Thread(target=_wrapped, daemon=True, name=name)
         holder.append(thread)
         with self._inflight_lock:
+            if self._shutting_down:
+                raise RuntimeError("OpenViking provider is shutting down")
+            predecessor = self._last_writer_by_sid.get(sid)
             self._inflight_writers.setdefault(sid, set()).add(thread)
-        thread.start()
+            self._last_writer_by_sid[sid] = thread
+            try:
+                thread.start()
+            except BaseException:
+                workers = self._inflight_writers.get(sid)
+                if workers is not None:
+                    workers.discard(thread)
+                    if not workers:
+                        self._inflight_writers.pop(sid, None)
+                if self._last_writer_by_sid.get(sid) is thread:
+                    if predecessor is not None:
+                        self._last_writer_by_sid[sid] = predecessor
+                    else:
+                        self._last_writer_by_sid.pop(sid, None)
+                raise
 
     def _drain_finalizers(self, timeout: float) -> bool:
         """Join every in-flight async session finalizer within a timeout.
@@ -3102,6 +3688,18 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 # instantly while still reporting alive can't hot-spin this loop.
                 t.join(timeout=min(slice_left, 0.05))
 
+    def _wait_for_session_finalizer(self, sid: str, timeout: float) -> bool:
+        """Wait until a prior generation's finalizer releases ``sid``."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._deferred_commit_lock:
+                pending = sid in self._deferred_commit_sids
+            if not pending:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+
     def _drain_writers(self, sid: str, timeout: float) -> bool:
         """Join every in-flight writer for sid within a shared timeout budget.
 
@@ -3125,6 +3723,20 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     break
                 t.join(timeout=slice_left)
 
+    @staticmethod
+    def _connection_identity_digest(snapshot: Optional[tuple]) -> str:
+        if snapshot is None:
+            return ""
+        payload = json.dumps(list(snapshot), ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _client_from_snapshot(snapshot: tuple) -> _VikingClient:
+        endpoint, api_key, account, user, agent = snapshot
+        return _VikingClient(
+            endpoint, api_key, account=account, user=user, agent=agent,
+        )
+
     def _new_client(self) -> _VikingClient:
         # Read the connection identity as ONE tuple load: these builders run on
         # background writer threads without _client_refresh_lock, and reading
@@ -3133,30 +3745,80 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # published after a successful health check; fall back to the field
         # reads for legacy/hand-wired paths where no snapshot exists yet.
         snapshot = self._conn_snapshot
-        if snapshot is not None:
-            endpoint, api_key, account, user, agent = snapshot
-            return _VikingClient(
-                endpoint, api_key, account=account, user=user, agent=agent,
+        if snapshot is None:
+            snapshot = (
+                self._endpoint,
+                self._api_key,
+                self._account,
+                self._user,
+                self._agent,
             )
-        return _VikingClient(
-            self._endpoint,
-            self._api_key,
-            account=self._account,
-            user=self._user,
-            agent=self._agent,
+        return self._client_from_snapshot(snapshot)
+
+    def _client_for_session_transaction(
+        self,
+        session_id: str,
+        *,
+        deadline: Optional[float] = None,
+    ) -> Optional[_VikingClient]:
+        """Return and, when needed, establish one session connection seal."""
+        sid = str(session_id or "").strip()
+        with self._session_state_lock:
+            snapshot = self._session_connection_snapshots.get(sid)
+        if snapshot is not None:
+            with self._client_refresh_lock:
+                published_client = self._client
+                published_snapshot = self._conn_snapshot or (
+                    self._endpoint,
+                    self._api_key,
+                    self._account,
+                    self._user,
+                    self._agent,
+                )
+            if published_client is not None and snapshot == published_snapshot:
+                return published_client
+            return self._client_from_snapshot(snapshot)
+
+        published_client, candidate_snapshot = self._ensure_client_state(
+            deadline=deadline,
         )
+        if published_client is None or candidate_snapshot is None:
+            return None
+        if not sid:
+            return published_client
+        with self._session_state_lock:
+            snapshot = self._session_connection_snapshots.get(sid)
+            if snapshot is None:
+                snapshot = candidate_snapshot
+                self._session_connection_snapshots[sid] = snapshot
+        if snapshot == candidate_snapshot:
+            return published_client
+        return self._client_from_snapshot(snapshot)
+
+    def _transaction_client(self) -> _VikingClient:
+        client = _TRANSACTION_CLIENT.get() or self._client
+        if client is None:
+            raise RuntimeError("OpenViking server not connected")
+        return client
 
     @staticmethod
     def _text_part(content: str) -> Dict[str, str]:
         return {"type": "text", "text": content}
 
-    def _turn_batch_payload(self, user_content: str, assistant_content: str) -> Dict[str, Any]:
+    def _turn_batch_payload(
+        self,
+        user_content: str,
+        assistant_content: str,
+        *,
+        assistant_peer_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         assistant_message: Dict[str, Any] = {
             "role": "assistant",
             "parts": [self._text_part(assistant_content)],
         }
-        if self._agent:
-            assistant_message["peer_id"] = self._agent
+        peer_id = self._agent if assistant_peer_id is None else assistant_peer_id
+        if peer_id:
+            assistant_message["peer_id"] = peer_id
         return {
             "messages": [
                 {"role": "user", "parts": [self._text_part(user_content)]},
@@ -3170,15 +3832,28 @@ class OpenVikingMemoryProvider(MemoryProvider):
         sid: str,
         user_content: str,
         assistant_content: str,
+        *,
+        assistant_peer_id: Optional[str] = None,
     ) -> None:
         client.post(
             f"/api/v1/sessions/{sid}/messages/batch",
-            self._turn_batch_payload(user_content, assistant_content),
+            self._turn_batch_payload(
+                user_content,
+                assistant_content,
+                assistant_peer_id=assistant_peer_id,
+            ),
         )
 
-    def _session_has_pending_tokens(self, sid: str) -> bool:
+    def _session_has_pending_tokens(
+        self,
+        sid: str,
+        client: Optional[_VikingClient] = None,
+    ) -> bool:
+        active_client = client or self._client
+        if active_client is None:
+            return False
         try:
-            response = self._client.get(f"/api/v1/sessions/{sid}")
+            response = active_client.get(f"/api/v1/sessions/{sid}")
         except Exception:
             return False
         session = self._unwrap_result(response)
@@ -3372,7 +4047,11 @@ class OpenVikingMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.debug("Could not remove OpenViking owner run lock %s: %s", path, e)
 
-    def _mark_session_pending(self, sid: str) -> None:
+    def _mark_session_pending(
+        self,
+        sid: str,
+        connection_snapshot: Optional[tuple] = None,
+    ) -> None:
         if not sid or self._has_committed_session(sid):
             return
         if sid in self._pending_marked_sids:
@@ -3387,7 +4066,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json_write(
                 path,
-                {"session_id": sid, "owner_run_id": self._run_id},
+                {
+                    "session_id": sid,
+                    "owner_run_id": self._run_id,
+                    "connection_id": self._connection_identity_digest(
+                        connection_snapshot
+                    ),
+                },
                 mode=0o600,
             )
             self._pending_marked_sids.add(sid)
@@ -3404,31 +4089,44 @@ class OpenVikingMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.debug("Could not clear OpenViking pending session %s: %s", sid, e)
 
-    def _pending_sessions(self) -> List[tuple[str, str]]:
+    def _pending_sessions(self) -> List[tuple[str, str, str]]:
         directory = self._pending_session_dir()
         if directory is None or not directory.is_dir():
             return []
-        sessions: List[tuple[str, str]] = []
+        sessions: List[tuple[str, str, str]] = []
         for path in sorted(directory.glob("*.json")):
             sid = ""
             owner_run_id = ""
+            connection_id = ""
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     sid = str(raw.get("session_id") or "").strip()
                     owner_run_id = str(raw.get("owner_run_id") or "").strip()
+                    connection_id = str(raw.get("connection_id") or "").strip()
             except Exception:
                 sid = ""
             sid = sid or unquote(path.stem).strip()
             if sid:
-                sessions.append((sid, owner_run_id))
+                sessions.append((sid, owner_run_id, connection_id))
         return sessions
 
     def _recover_pending_sessions(self) -> None:
         if not self._client:
             return
+        recovery_snapshot = self._conn_snapshot
+        recovery_client = (
+            self._client_from_snapshot(recovery_snapshot)
+            if recovery_snapshot is not None
+            else self._client
+        )
+        current_connection_id = self._connection_identity_digest(
+            recovery_snapshot
+        )
         pending_by_owner: Dict[str, List[str]] = {}
-        for sid, owner_run_id in self._pending_sessions():
+        for sid, owner_run_id, connection_id in self._pending_sessions():
+            if recovery_snapshot is not None and connection_id != current_connection_id:
+                continue
             pending_by_owner.setdefault(owner_run_id, []).append(sid)
 
         for owner_run_id, sids in pending_by_owner.items():
@@ -3436,31 +4134,46 @@ class OpenVikingMemoryProvider(MemoryProvider):
             if not recoverable:
                 continue
 
+            with self._deferred_commit_lock:
+                if self._shutting_down:
+                    reserved_sids: List[str] = []
+                else:
+                    reserved_sids = [
+                        pending_sid for pending_sid in sids
+                        if pending_sid not in self._deferred_commit_sids
+                    ]
+                    self._deferred_commit_sids.update(reserved_sids)
+            if not reserved_sids:
+                self._release_owner_run_claim(owner_run_id, owner_lock_file)
+                continue
+
             holder: List[threading.Thread] = []
 
             def _recover_owner(
-                pending_sids: tuple = tuple(sids),
+                pending_sids: tuple = tuple(reserved_sids),
                 pending_owner_run_id: str = owner_run_id,
                 pending_owner_lock_file: Optional[Any] = owner_lock_file,
+                pending_client: _VikingClient = recovery_client,
             ) -> None:
                 try:
                     for pending_sid in pending_sids:
-                        with self._deferred_commit_lock:
-                            if self._shutting_down or pending_sid in self._deferred_commit_sids:
-                                continue
-                            self._deferred_commit_sids.add(pending_sid)
                         try:
                             if self._has_committed_session(pending_sid):
                                 self._clear_pending_session(pending_sid)
+                                if pending_sid == self._session_id:
+                                    self._clear_session_committed(pending_sid)
                                 continue
                             if self._shutting_down:
                                 continue
-                            self._commit_session(
+                            committed = self._commit_session(
                                 pending_sid,
                                 0,
                                 context="during startup recovery",
                                 clear_missing=True,
+                                client=pending_client,
                             )
+                            if committed and pending_sid == self._session_id:
+                                self._clear_session_committed(pending_sid)
                         finally:
                             with self._deferred_commit_lock:
                                 self._deferred_commit_sids.discard(pending_sid)
@@ -3481,9 +4194,22 @@ class OpenVikingMemoryProvider(MemoryProvider):
             holder.append(thread)
             with self._deferred_commit_lock:
                 self._deferred_commit_threads.add(thread)
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                with self._deferred_commit_lock:
+                    self._deferred_commit_threads.discard(thread)
+                    for pending_sid in reserved_sids:
+                        self._deferred_commit_sids.discard(pending_sid)
+                self._release_owner_run_claim(owner_run_id, owner_lock_file)
+                raise
 
-    def _session_needs_commit(self, sid: str, turn_count: int) -> bool:
+    def _session_needs_commit(
+        self,
+        sid: str,
+        turn_count: int,
+        client: Optional[_VikingClient] = None,
+    ) -> bool:
         # Already-committed sessions never need a second commit, regardless of
         # the turn counter — a racing sync_turn can re-increment _turn_count
         # after a commit+reset, so the committed-guard must win over turn_count.
@@ -3491,7 +4217,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return False
         if turn_count > 0:
             return True
-        return self._session_has_pending_tokens(sid)
+        return self._session_has_pending_tokens(sid, client)
 
     def _commit_session(
         self,
@@ -3500,9 +4226,15 @@ class OpenVikingMemoryProvider(MemoryProvider):
         *,
         context: str,
         clear_missing: bool = False,
+        client: Optional[_VikingClient] = None,
     ) -> bool:
+        if self._shutting_down:
+            return False
+        active_client = client or self._client
+        if active_client is None:
+            return False
         try:
-            self._client.post(
+            active_client.post(
                 f"/api/v1/sessions/{sid}/commit",
                 {"keep_recent_count": 0},
             )
@@ -3534,10 +4266,19 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 return
             self._deferred_commit_sids.add(sid)
 
+        connection_snapshot = self._session_connection_snapshots.get(sid)
+
         holder: List[threading.Thread] = []
 
         def _finalize() -> None:
             try:
+                session_client = (
+                    self._client_from_snapshot(connection_snapshot)
+                    if connection_snapshot is not None
+                    else self._client
+                )
+                if session_client is None:
+                    return
                 if self._shutting_down:
                     return
                 if not self._drain_writers(sid, timeout=_DEFERRED_COMMIT_TIMEOUT):
@@ -3549,8 +4290,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     return
                 if self._shutting_down:
                     return
-                if self._session_needs_commit(sid, turn_count):
-                    self._commit_session(sid, turn_count, context=context)
+                if self._session_needs_commit(sid, turn_count, session_client):
+                    self._commit_session(
+                        sid,
+                        turn_count,
+                        context=context,
+                        client=session_client,
+                    )
             finally:
                 with self._deferred_commit_lock:
                     self._deferred_commit_sids.discard(sid)
@@ -3565,7 +4311,27 @@ class OpenVikingMemoryProvider(MemoryProvider):
         holder.append(thread)
         with self._deferred_commit_lock:
             self._deferred_commit_threads.add(thread)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            with self._deferred_commit_lock:
+                self._deferred_commit_threads.discard(thread)
+                self._deferred_commit_sids.discard(sid)
+            raise
+
+    @staticmethod
+    def _bounded_automatic_query(query: str) -> str:
+        query = query or ""
+        if len(query) <= _RECALL_QUERY_MATCH_CHARS:
+            return query.strip()
+
+        marker = "\n…\n"
+        remaining = _RECALL_QUERY_MATCH_CHARS - len(marker)
+        head_chars = remaining // 2
+        tail_chars = remaining - head_chars
+        head = _bounded_unicode_prefix(query, head_chars).lstrip()
+        tail = _bounded_unicode_suffix(query, tail_chars).rstrip()
+        return f"{head}{marker}{tail}"
 
     def _search_prefetch_context(
         self,
@@ -3573,13 +4339,24 @@ class OpenVikingMemoryProvider(MemoryProvider):
         *,
         session_id: str = "",
         client: Optional[_VikingClient] = None,
+        deadline: Optional[float] = None,
+        cfg: Optional[Dict[str, Any]] = None,
     ) -> str:
-        query_text = (query or "").strip()
-        if len(query_text) < _RECALL_QUERY_MIN_CHARS:
+        query_text = self._bounded_automatic_query(query)
+        if not query_text:
             return ""
+        if not self._query_has_topical_signal(query_text):
+            return ""
+        if cfg is None:
+            cfg = self._recall_config()
+        active_deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + cfg["timeout_seconds"]
+        )
         if client is None:
             if self._env_refresh_enabled:
-                client = self._ensure_client()
+                client = self._ensure_client(deadline=active_deadline)
             elif self._client is not None:
                 # Legacy/hand-wired path: no env baseline yet. Build from the
                 # cached identity, degrading to "" like the rest of prefetch.
@@ -3592,43 +4369,59 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return ""
 
         try:
-            cfg = self._recall_config()
             candidate_limit = max(cfg["limit"] * 4, 20)
-            deadline = time.monotonic() + cfg["timeout_seconds"]
             candidates: List[Dict[str, Any]] = []
             context_type: str | List[str] = (
                 ["memory", "resource"] if cfg["resources"] else "memory"
             )
 
-            resp = self._post_prefetch_search(
-                client,
-                query_text,
-                session_id,
-                limit=candidate_limit,
-                context_type=context_type,
-                deadline=deadline,
-                request_timeout=cfg["request_timeout_seconds"],
+            resp = _run_isolated_until_deadline(
+                lambda: self._post_prefetch_search(
+                    client,
+                    query_text,
+                    limit=candidate_limit,
+                    context_type=context_type,
+                    deadline=active_deadline,
+                    request_timeout=cfg["request_timeout_seconds"],
+                ),
+                active_deadline,
             )
             result = self._unwrap_result(resp)
             if not isinstance(result, dict):
                 return ""
             for ctx_type in ("memories", "resources"):
-                for item in result.get(ctx_type, []) or []:
+                raw_items = result.get(ctx_type, [])
+                if not isinstance(raw_items, list):
+                    continue
+                raw_iterator = iter(raw_items)
+                for _scanned in range(candidate_limit):
+                    try:
+                        item = next(raw_iterator)
+                    except StopIteration:
+                        break
+                    if time.monotonic() >= active_deadline:
+                        return ""
+                    if len(candidates) >= candidate_limit:
+                        break
                     if isinstance(item, dict):
                         candidates.append(item)
+                if len(candidates) >= candidate_limit:
+                    break
 
             selected = self._select_recall_candidates(
                 candidates,
                 query_text,
                 limit=cfg["limit"],
                 score_threshold=cfg["score_threshold"],
+                deadline=active_deadline,
             )
             parts = self._build_prefetch_entries(
                 client,
                 selected,
+                query_tokens=self._query_topical_tokens(query_text),
                 prefer_abstract=cfg["prefer_abstract"],
                 max_injected_chars=cfg["max_injected_chars"],
-                deadline=deadline,
+                deadline=active_deadline,
                 request_timeout=cfg["request_timeout_seconds"],
                 full_read_limit=cfg["full_read_limit"],
             )
@@ -3774,8 +4567,24 @@ class OpenVikingMemoryProvider(MemoryProvider):
             ),
         }
 
-    def _session_start_memory_enabled(self) -> bool:
-        cfg = _load_hermes_openviking_config()
+    def _prefetch_config(self) -> Dict[str, Any]:
+        """Recall settings plus private session-start values for one bounded turn."""
+        cfg = dict(self._recall_config())
+        if {
+            "session_start_memory_enabled",
+            "profile_token_budget",
+        }.issubset(cfg):
+            return cfg
+        provider_cfg = _load_hermes_openviking_config()
+        cfg["session_start_memory_enabled"] = self._session_start_memory_enabled(
+            provider_cfg
+        )
+        cfg["profile_token_budget"] = self._profile_token_budget(provider_cfg)
+        return cfg
+
+    def _session_start_memory_enabled(self, cfg: Optional[Dict[str, Any]] = None) -> bool:
+        if cfg is None:
+            cfg = _load_hermes_openviking_config()
         value = cfg.get(
             "session_start_memory_enabled",
             _DEFAULT_SESSION_START_MEMORY_ENABLED,
@@ -3795,8 +4604,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
         )
         return _DEFAULT_SESSION_START_MEMORY_ENABLED
 
-    def _profile_token_budget(self) -> int:
-        cfg = _load_hermes_openviking_config()
+    def _profile_token_budget(self, cfg: Optional[Dict[str, Any]] = None) -> int:
+        if cfg is None:
+            cfg = _load_hermes_openviking_config()
         return self._setting_int(
             "OPENVIKING_PROFILE_TOKEN_BUDGET",
             cfg.get("profile_token_budget", _DEFAULT_PROFILE_TOKEN_BUDGET),
@@ -3806,36 +4616,77 @@ class OpenVikingMemoryProvider(MemoryProvider):
         )
 
     @staticmethod
-    def _extract_text_content(resp: Any) -> str:
+    def _extract_text_content(resp: Any, *, max_chars: int) -> str:
+        if max_chars <= 0:
+            return ""
         result = OpenVikingMemoryProvider._unwrap_result(resp)
         if isinstance(result, str):
-            return result.strip()
+            return result[:max_chars].strip()
         if isinstance(result, dict):
-            return str(result.get("content") or result.get("text") or "").strip()
+            for key in ("content", "text"):
+                value = result.get(key)
+                if isinstance(value, str):
+                    bounded = value[:max_chars].strip()
+                    if bounded:
+                        return bounded
         return ""
 
     @staticmethod
-    def _extract_memory_listing(resp: Any) -> List[Dict[str, str]]:
+    def _extract_memory_listing(
+        resp: Any,
+        *,
+        deadline: float,
+        max_items: int,
+    ) -> List[Dict[str, str]]:
         result = OpenVikingMemoryProvider._unwrap_result(resp)
-        if not isinstance(result, list):
+        if not isinstance(result, list) or max_items <= 0:
             return []
 
         entries: List[Dict[str, str]] = []
-        for raw in result:
+        raw_iterator = iter(result)
+        for _scanned in range(max_items):
+            if time.monotonic() >= deadline:
+                return []
+            try:
+                raw = next(raw_iterator)
+            except StopIteration:
+                break
             if not isinstance(raw, dict) or raw.get("isDir"):
                 continue
-            name = str(raw.get("rel_path") or raw.get("name") or "").strip()
+            raw_name = raw.get("rel_path") or raw.get("name")
+            if not isinstance(raw_name, str):
+                continue
+            name = raw_name[:_SESSION_START_LIST_NAME_CHARS].strip()
             if not name.endswith(".md"):
                 continue
-            abstract = " ".join(str(raw.get("abstract") or "").split())[:200]
+            if any(
+                unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+                for ch in name
+            ):
+                continue
+            name = html.escape(name, quote=True)
+            raw_abstract = raw.get("abstract")
+            abstract = (
+                " ".join(
+                    raw_abstract[:_SESSION_START_LIST_ABSTRACT_CHARS].split()
+                )[:200]
+                if isinstance(raw_abstract, str)
+                else ""
+            )
+            abstract = html.escape(abstract, quote=True)
             entries.append({"name": name, "abstract": abstract})
         entries.sort(key=lambda entry: entry["name"])
         return entries
 
     @staticmethod
-    def _token_units(content: str) -> int:
+    def _token_units(content: str, *, deadline: Optional[float] = None) -> int:
         """Return quarter-token units using the shared OpenViking estimator."""
-        return sum(6 if ord(ch) >= 0x3000 else 1 for ch in content)
+        units = 0
+        for index, ch in enumerate(content):
+            if deadline is not None and index % 256 == 0 and time.monotonic() >= deadline:
+                raise TimeoutError("OpenViking session-start budget exhausted")
+            units += 6 if ord(ch) >= 0x3000 else 1
+        return units
 
     @classmethod
     def _estimate_tokens(cls, content: str) -> int:
@@ -3843,23 +4694,39 @@ class OpenVikingMemoryProvider(MemoryProvider):
         return (units + 3) // 4
 
     @classmethod
-    def _take_token_prefix(cls, content: str, max_units: int) -> str:
+    def _take_token_prefix(
+        cls,
+        content: str,
+        max_units: int,
+        *,
+        deadline: Optional[float] = None,
+    ) -> str:
         if max_units <= 0:
             return ""
         used = 0
         for index, ch in enumerate(content):
+            if deadline is not None and index % 256 == 0 and time.monotonic() >= deadline:
+                raise TimeoutError("OpenViking session-start budget exhausted")
             used += 6 if ord(ch) >= 0x3000 else 1
             if used > max_units:
                 return content[:index]
         return content
 
     @classmethod
-    def _take_token_suffix(cls, content: str, max_units: int) -> str:
+    def _take_token_suffix(
+        cls,
+        content: str,
+        max_units: int,
+        *,
+        deadline: Optional[float] = None,
+    ) -> str:
         if max_units <= 0:
             return ""
         used = 0
         start = len(content)
-        for idx in range(len(content) - 1, -1, -1):
+        for scanned, idx in enumerate(range(len(content) - 1, -1, -1)):
+            if deadline is not None and scanned % 256 == 0 and time.monotonic() >= deadline:
+                raise TimeoutError("OpenViking session-start budget exhausted")
             ch = content[idx]
             used += 6 if ord(ch) >= 0x3000 else 1
             if used > max_units:
@@ -3868,18 +4735,28 @@ class OpenVikingMemoryProvider(MemoryProvider):
         return content
 
     @classmethod
-    def _truncate_profile_content(cls, content: str, max_units: int) -> str:
+    def _truncate_profile_content(
+        cls,
+        content: str,
+        max_units: int,
+        *,
+        deadline: Optional[float] = None,
+    ) -> str:
         content = content.strip()
-        if cls._token_units(content) <= max_units:
+        if cls._token_units(content, deadline=deadline) <= max_units:
             return content
 
         def _head_only() -> str:
             marker = "\n... [profile truncated]"
-            marker_units = cls._token_units(marker)
+            marker_units = cls._token_units(marker, deadline=deadline)
             if marker_units >= max_units:
-                return cls._take_token_prefix(content, max_units)
-            head = cls._take_token_prefix(content, max_units - marker_units).rstrip()
-            return f"{head}{marker}" if head else cls._take_token_prefix(content, max_units)
+                return cls._take_token_prefix(content, max_units, deadline=deadline)
+            head = cls._take_token_prefix(
+                content, max_units - marker_units, deadline=deadline
+            ).rstrip()
+            return f"{head}{marker}" if head else cls._take_token_prefix(
+                content, max_units, deadline=deadline
+            )
 
         lines = content.split("\n")
         head_line_count = 8
@@ -3887,17 +4764,19 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return _head_only()
 
         marker = "\n... [profile middle elided] ...\n"
-        remaining = max_units - cls._token_units(marker)
+        remaining = max_units - cls._token_units(marker, deadline=deadline)
         if remaining <= 0:
             return _head_only()
 
         head = cls._take_token_prefix(
             "\n".join(lines[:head_line_count]),
             remaining // 2,
+            deadline=deadline,
         ).rstrip()
         tail = cls._take_token_suffix(
             "\n".join(lines[head_line_count:]),
-            remaining - cls._token_units(head),
+            remaining - cls._token_units(head, deadline=deadline),
+            deadline=deadline,
         ).lstrip()
         return f"{head}{marker}{tail}" if tail else _head_only()
 
@@ -3907,19 +4786,37 @@ class OpenVikingMemoryProvider(MemoryProvider):
         *,
         deadline: float,
         request_timeout: float,
+        max_chars: int,
     ) -> Optional[str]:
         try:
             timeout = self._remaining_recall_timeout(deadline, request_timeout)
-            resp = client.get(
-                "/api/v1/content/read",
-                params={"uri": _PROFILE_URI},
-                timeout=timeout,
+            resp = _run_isolated_until_deadline(
+                lambda: client.get(
+                    "/api/v1/content/read",
+                    params={"uri": _PROFILE_URI},
+                    timeout=timeout,
+                    deadline=deadline,
+                ),
+                deadline,
             )
         except Exception as e:
             if _status_code_from_error(e) in {404, 410}:
                 return ""
             return None
-        return self._extract_text_content(resp)
+        result = self._unwrap_result(resp)
+        if isinstance(result, str):
+            return html.escape(
+                self._extract_text_content(resp, max_chars=max_chars),
+                quote=False,
+            )
+        if isinstance(result, dict) and any(
+            isinstance(result.get(key), str) for key in ("content", "text")
+        ):
+            return html.escape(
+                self._extract_text_content(resp, max_chars=max_chars),
+                quote=False,
+            )
+        return None
 
     def _list_session_start_memories(
         self,
@@ -3928,17 +4825,27 @@ class OpenVikingMemoryProvider(MemoryProvider):
         *,
         deadline: float,
         request_timeout: float,
-    ) -> List[Dict[str, str]]:
+    ) -> Optional[List[Dict[str, str]]]:
         try:
             timeout = self._remaining_recall_timeout(deadline, request_timeout)
-            resp = client.get(
-                "/api/v1/fs/ls",
-                params={"uri": uri, **_SESSION_START_LIST_PARAMS},
-                timeout=timeout,
+            resp = _run_isolated_until_deadline(
+                lambda: client.get(
+                    "/api/v1/fs/ls",
+                    params={"uri": uri, **_SESSION_START_LIST_PARAMS},
+                    timeout=timeout,
+                    deadline=deadline,
+                ),
+                deadline,
             )
         except Exception:
-            return []
-        return self._extract_memory_listing(resp)
+            return None
+        if not isinstance(self._unwrap_result(resp), list):
+            return None
+        return self._extract_memory_listing(
+            resp,
+            deadline=deadline,
+            max_items=_SESSION_START_LIST_SCAN_LIMIT,
+        )
 
     def _read_session_start_memory_parts(
         self,
@@ -3946,6 +4853,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         client: Optional[_VikingClient] = None,
         deadline: float,
         request_timeout: float,
+        max_profile_chars: int,
     ) -> Dict[str, Any]:
         active_client = client or self._client
         if not active_client:
@@ -3955,23 +4863,22 @@ class OpenVikingMemoryProvider(MemoryProvider):
             active_client,
             deadline=deadline,
             request_timeout=request_timeout,
+            max_chars=max_profile_chars,
         )
         if profile is None:
             return {"profile": None, "preferences": [], "entities": []}
+        preferences = self._list_session_start_memories(
+            active_client, _PREFERENCES_URI, deadline=deadline,
+            request_timeout=request_timeout)
+        entities = self._list_session_start_memories(
+            active_client, _ENTITIES_URI, deadline=deadline,
+            request_timeout=request_timeout)
+        if preferences is None or entities is None:
+            return {"profile": None, "preferences": [], "entities": []}
         return {
             "profile": profile,
-            "preferences": self._list_session_start_memories(
-                active_client,
-                _PREFERENCES_URI,
-                deadline=deadline,
-                request_timeout=request_timeout,
-            ),
-            "entities": self._list_session_start_memories(
-                active_client,
-                _ENTITIES_URI,
-                deadline=deadline,
-                request_timeout=request_timeout,
-            ),
+            "preferences": preferences,
+            "entities": entities,
         }
 
     @staticmethod
@@ -4000,29 +4907,33 @@ class OpenVikingMemoryProvider(MemoryProvider):
         uri: str,
         entries: List[Dict[str, str]],
         max_units: int,
+        *,
+        deadline: Optional[float] = None,
     ) -> tuple[List[str], int]:
         if not entries or max_units <= 0:
             return [], 0
 
         header = f"  {uri}/"
-        header_units = cls._token_units(header)
+        header_units = cls._token_units(header, deadline=deadline)
         if header_units > max_units:
             stub = f"  {uri}/  ({len(entries)} entries; use `viking_search`)"
-            stub_units = cls._token_units(stub)
+            stub_units = cls._token_units(stub, deadline=deadline)
             return ([stub], stub_units) if stub_units <= max_units else ([], 0)
 
         lines = [header]
         used = header_units
-        newline_units = cls._token_units("\n")
+        newline_units = cls._token_units("\n", deadline=deadline)
         for index, entry in enumerate(entries):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("OpenViking session-start budget exhausted")
             abstract = entry.get("abstract", "")
             description = f" — {abstract}" if abstract else ""
             line = f"    - {entry['name']}{description}"
-            line_units = newline_units + cls._token_units(line)
+            line_units = newline_units + cls._token_units(line, deadline=deadline)
             if used + line_units > max_units:
                 remaining = len(entries) - index
                 tail = f"    ... +{remaining} more, use `viking_search`"
-                tail_units = newline_units + cls._token_units(tail)
+                tail_units = newline_units + cls._token_units(tail, deadline=deadline)
                 if used + tail_units <= max_units:
                     lines.append(tail)
                     used += tail_units
@@ -4039,7 +4950,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
         preferences: List[Dict[str, str]],
         entities: List[Dict[str, str]],
         token_budget: int,
+        deadline: Optional[float] = None,
     ) -> str:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("OpenViking session-start budget exhausted")
         profile = profile.strip()
         if not profile and not preferences and not entities:
             return ""
@@ -4051,14 +4965,16 @@ class OpenVikingMemoryProvider(MemoryProvider):
             [placeholder] if entities else [],
         )
         placeholder_count = int(bool(profile)) + int(bool(preferences)) + int(bool(entities))
-        overhead_units = cls._token_units(scaffold) - placeholder_count
+        overhead_units = cls._token_units(scaffold, deadline=deadline) - placeholder_count
         available_units = max(0, (token_budget * 4) - overhead_units)
 
         profile_text = ""
         if profile and available_units > 0:
             profile_units = min(available_units, token_budget * 2)
-            profile_text = cls._truncate_profile_content(profile, profile_units)
-            available_units -= cls._token_units(profile_text)
+            profile_text = cls._truncate_profile_content(
+                profile, profile_units, deadline=deadline
+            )
+            available_units -= cls._token_units(profile_text, deadline=deadline)
 
         preference_lines: List[str] = []
         entity_lines: List[str] = []
@@ -4070,12 +4986,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
             _PREFERENCES_URI,
             preferences,
             preference_budget,
+            deadline=deadline,
         )
         available_units -= preference_units
         entity_lines, _ = cls._format_memory_listing(
             _ENTITIES_URI,
             entities,
             available_units,
+            deadline=deadline,
         )
 
         return cls._assemble_session_start_memory_block(
@@ -4084,82 +5002,437 @@ class OpenVikingMemoryProvider(MemoryProvider):
             entity_lines,
         )
 
-    def _session_start_memory_context(self, session_id: str) -> str:
-        if not self._session_start_memory_enabled():
-            return ""
+    def _session_start_memory_context(
+        self,
+        session_id: str,
+        *,
+        client: Optional[_VikingClient] = None,
+        deadline: Optional[float] = None,
+        cfg: Optional[Dict[str, Any]] = None,
+    ) -> str:
         session_key = session_id or self._session_id or "__openviking_default_session__"
         if session_key in self._profile_prefetched_sessions:
             return ""
+        if deadline is not None and time.monotonic() >= deadline:
+            return ""
         try:
-            cfg = self._recall_config()
-            deadline = time.monotonic() + cfg["timeout_seconds"]
+            if cfg is None:
+                cfg = (
+                    _run_isolated_until_deadline(self._recall_config, deadline)
+                    if deadline is not None else self._recall_config()
+                )
+            if not isinstance(cfg, dict):
+                return ""
+            active_deadline = (
+                deadline
+                if deadline is not None
+                else time.monotonic() + cfg["timeout_seconds"]
+            )
+            if time.monotonic() >= active_deadline:
+                return ""
+            session_cfg = cfg
+            if (
+                "session_start_memory_enabled" not in session_cfg
+                or "profile_token_budget" not in session_cfg
+            ):
+                session_cfg = (
+                    _run_isolated_until_deadline(
+                        _load_hermes_openviking_config, active_deadline
+                    )
+                    if deadline is not None
+                    else _load_hermes_openviking_config()
+                )
+            if not self._session_start_memory_enabled(session_cfg):
+                return ""
+            token_budget = self._profile_token_budget(session_cfg)
             raw_parts = self._read_session_start_memory_parts(
-                deadline=deadline,
+                client=client,
+                deadline=active_deadline,
                 request_timeout=cfg["request_timeout_seconds"],
+                max_profile_chars=token_budget * 4,
             )
         except Exception as e:
             logger.debug("OpenViking session-start memory prefetch failed: %s", e)
             return ""
+        if time.monotonic() >= active_deadline:
+            return ""
         profile = raw_parts.get("profile")
         if profile is None:
             return ""
+        try:
+            context = self._build_session_start_memory_block(
+                profile=profile,
+                preferences=raw_parts.get("preferences") or [],
+                entities=raw_parts.get("entities") or [],
+                token_budget=token_budget,
+                deadline=active_deadline,
+            )
+        except Exception as e:
+            logger.debug("OpenViking session-start context build failed: %s", e)
+            return ""
+        if time.monotonic() >= active_deadline or not context:
+            return ""
         self._profile_prefetched_sessions.add(session_key)
-        return self._build_session_start_memory_block(
-            profile=profile,
-            preferences=raw_parts.get("preferences") or [],
-            entities=raw_parts.get("entities") or [],
-            token_budget=self._profile_token_budget(),
-        )
+        return context
+
+    @staticmethod
+    def _is_finite_recall_score(value: Any) -> bool:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        if isinstance(value, int):
+            return 0 <= value <= 1
+        score = value
+        return math.isfinite(score) and 0.0 <= score <= 1.0
 
     @staticmethod
     def _clamp_score(value: Any) -> float:
-        try:
-            score = float(value)
-        except (TypeError, ValueError):
+        if not OpenVikingMemoryProvider._is_finite_recall_score(value):
             return 0.0
-        return max(0.0, min(1.0, score))
+        return float(value)
 
     @staticmethod
     def _recall_category(item: Dict[str, Any]) -> str:
-        category = str(item.get("category") or "").strip()
+        raw_category = item.get("category")
+        category = (
+            raw_category[:_RECALL_CATEGORY_CHARS].strip()
+            if isinstance(raw_category, str)
+            else ""
+        )
+        category = "".join(
+            " "
+            if ch in "[]<>"
+            or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+            else ch
+            for ch in category
+        )
+        category = " ".join(category.split())
         return category or "memory"
 
     @staticmethod
     def _recall_abstract(item: Dict[str, Any]) -> str:
         for key in ("abstract", "overview", "text", "content"):
             value = item.get(key)
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        uri = item.get("uri")
-        return str(uri or "").strip()
+            if isinstance(value, str):
+                bounded = _bounded_unicode_prefix(
+                    value, _RECALL_CANDIDATE_MATCH_CHARS
+                ).strip()
+                if bounded:
+                    return bounded
+        return ""
 
     @staticmethod
     def _dedupe_key(item: Dict[str, Any]) -> str:
-        uri = str(item.get("uri") or "").strip()
-        category = str(item.get("category") or "").strip().lower() or "unknown"
-        abstract = OpenVikingMemoryProvider._recall_abstract(item).lower()
+        uri = str(item.get("uri") or "")[:_RECALL_CANDIDATE_URI_CHARS].strip()
+        raw_category = item.get("category")
+        category = (
+            raw_category[:_RECALL_CATEGORY_CHARS].strip().lower()
+            if isinstance(raw_category, str)
+            else "unknown"
+        ) or "unknown"
+        abstract = OpenVikingMemoryProvider._normalized_recall_text(
+            OpenVikingMemoryProvider._recall_abstract(item)
+        )
         abstract = " ".join(abstract.split())
-        uri_lower = uri.lower()
+        uri_lower = OpenVikingMemoryProvider._normalized_recall_text(uri)
         if abstract and "/events/" not in uri_lower and "/cases/" not in uri_lower:
             return f"abstract:{category}:{abstract}"
-        return f"uri:{uri}"
+        return f"uri:{uri_lower}"
 
     @staticmethod
-    def _query_tokens(query: str) -> List[str]:
-        tokens = []
-        for raw in query.lower().replace("_", " ").split():
-            token = "".join(ch for ch in raw if ch.isalnum())
-            if len(token) >= 2:
-                tokens.append(token)
-        return tokens[:8]
+    def _normalized_recall_text(text: str) -> str:
+        return unicodedata.normalize("NFKC", text).casefold()
+
+    @classmethod
+    def _normalized_recall_phrase(cls, text: str) -> str:
+        normalized = cls._normalized_recall_text(text)
+        return "".join(re.findall(r"[^\W_]+", normalized))
+
+    @staticmethod
+    def _alternating_edge_indices(count: int):
+        left, right = 0, count - 1
+        while left <= right:
+            yield left
+            if right != left:
+                yield right
+            left += 1
+            right -= 1
+
+    @classmethod
+    def _recall_lexical_parts(cls, text: str) -> List[str]:
+        parts: List[str] = []
+        current: List[str] = []
+        kind = ""
+        for ch in text:
+            next_kind = (
+                "han" if _is_han_codepoint(ch) else
+                "word" if ch.isalnum() or ch == "_" else
+                kind if current and unicodedata.category(ch).startswith("M") else ""
+            )
+            if not next_kind or (current and next_kind != kind):
+                if current:
+                    parts.append("".join(current))
+                    current = []
+                kind = ""
+            if next_kind:
+                current.append(ch)
+                kind = next_kind
+        if current:
+            parts.append("".join(current))
+        return parts
+
+    @classmethod
+    def _normalized_recall_tokens(
+        cls,
+        text: str,
+        *,
+        max_chars: int = _RECALL_CANDIDATE_MATCH_CHARS,
+        max_tokens: int = _RECALL_CANDIDATE_TOKEN_SCAN_LIMIT,
+    ) -> List[str]:
+        """Tokenize text for exact, Unicode-aware recall overlap checks.
+
+        Han-script runs are expanded into bounded two-to-four-character n-grams
+        so short topics and topics embedded in non-whitespace sentences match
+        symmetrically. Tokens are deduplicated in encounter order so repeated
+        filler cannot inflate rank.
+        """
+        normalized = cls._normalized_recall_text(
+            _bounded_unicode_prefix(text, max_chars)
+        )
+        tokens: List[str] = []
+        seen: Set[str] = set()
+        for part in cls._recall_lexical_parts(normalized):
+                if cls._is_han_token(part):
+                    shortest_size = min(_RECALL_CJK_NGRAM_SIZES)
+                    candidates = (
+                        part[index : index + size]
+                        for index in cls._alternating_edge_indices(
+                            len(part) - shortest_size + 1
+                        )
+                        for size in reversed(_RECALL_CJK_NGRAM_SIZES)
+                        if index + size <= len(part)
+                    )
+                else:
+                    candidates = iter((part,)) if len(part) >= 2 else iter(())
+                for token in candidates:
+                    if token not in seen:
+                        seen.add(token)
+                        tokens.append(token)
+                        if len(tokens) >= max_tokens:
+                            return tokens
+        return tokens
+
+    @classmethod
+    def _query_tokens(cls, query: str) -> List[str]:
+        return cls._normalized_recall_tokens(
+            query,
+            max_chars=_RECALL_QUERY_MATCH_CHARS,
+            max_tokens=_RECALL_QUERY_TOKEN_SCAN_LIMIT,
+        )[:8]
+
+    @classmethod
+    def _query_identifier_tokens(cls, query: str) -> List[str]:
+        normalized = unicodedata.normalize(
+            "NFKC", query[:_RECALL_QUERY_MATCH_CHARS]
+        )
+        identifiers: List[str] = []
+        for token in re.findall(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*", normalized):
+            folded = token.casefold()
+            if folded in _RECALL_CONTEXT_ONLY_TOKENS:
+                continue
+            is_identifier = (
+                any(ch.isdigit() for ch in token)
+                or "_" in token
+                or (len(token) >= 2 and token.isupper())
+                or (
+                    any(ch.isupper() for ch in token[1:])
+                    and any(ch.islower() for ch in token)
+                )
+            )
+            if is_identifier and folded not in identifiers:
+                identifiers.append(folded)
+        return identifiers[-1:] + identifiers[:-1] if identifiers else []
+
+    @classmethod
+    def _query_topical_tokens(cls, query: str) -> List[str]:
+        topical = [
+            token
+            for token in cls._normalized_recall_tokens(
+                query,
+                max_chars=_RECALL_QUERY_MATCH_CHARS,
+                max_tokens=_RECALL_QUERY_TOKEN_SCAN_LIMIT,
+            )
+            if token not in _RECALL_CONTEXT_ONLY_TOKENS
+            and not (
+                cls._is_han_token(token)
+                and all(ch in _RECALL_CONTEXT_ONLY_HAN_CHARS for ch in token)
+            )
+        ]
+        normalized = cls._normalized_recall_text(query[:_RECALL_QUERY_MATCH_CHARS])
+        lexical_parts = cls._recall_lexical_parts(normalized)
+        tail_topical: List[str] = []
+        for lexical_part in reversed(lexical_parts):
+            candidate_tokens = [
+                token
+                for token in cls._normalized_recall_tokens(
+                    lexical_part,
+                    max_chars=_RECALL_QUERY_MATCH_CHARS,
+                    max_tokens=8,
+                )
+                if token not in _RECALL_CONTEXT_ONLY_TOKENS
+                and not (
+                    cls._is_han_token(token)
+                    and all(ch in _RECALL_CONTEXT_ONLY_HAN_CHARS for ch in token)
+                )
+            ]
+            if candidate_tokens:
+                tail_topical = candidate_tokens
+                break
+        identifiers = cls._query_identifier_tokens(query)
+        ordered = identifiers + [
+            token
+            for token in tail_topical + topical
+            if token not in identifiers
+        ]
+        ordered = list(dict.fromkeys(ordered))
+        return ordered[:8]
+
+    @classmethod
+    def _query_has_identifier_like_topic(cls, query: str) -> bool:
+        return bool(cls._query_identifier_tokens(query))
+
+    @classmethod
+    def _query_has_concrete_han_topic(cls, query: str) -> bool:
+        normalized = cls._normalized_recall_text(
+            query[:_RECALL_QUERY_MATCH_CHARS]
+        )
+        han_runs = [part for part in cls._recall_lexical_parts(normalized)
+                    if cls._is_han_token(part)]
+        substantive_runs = []
+        for run in han_runs:
+            stripped = run
+            for term in _RECALL_CONTEXT_ONLY_HAN_TERMS:
+                stripped = stripped.replace(term, "")
+            stripped = "".join(
+                ch for ch in stripped if ch not in _RECALL_CONTEXT_ONLY_HAN_CHARS
+            )
+            substantive_runs.append(stripped)
+        return any(len(run) >= 2 for run in substantive_runs)
+
+    @classmethod
+    def _query_has_topical_signal(cls, query: str) -> bool:
+        """Return whether current-query-only recall has an independent topic.
+
+        A single generic predicate (for example ``did that work?``) is not a
+        topic. One-token automatic recall is reserved for identifiers, named
+        terms, and concrete Han topics; ordinary prose needs at least three
+        substantive tokens. Ambiguous prompts fail closed and can still use the
+        explicit deep-search tool.
+        """
+        normalized_phrase = cls._normalized_recall_phrase(
+            query[:_RECALL_QUERY_MATCH_CHARS]
+        )
+        if normalized_phrase in _RECALL_CONTEXT_ONLY_PHRASES:
+            return False
+        normalized_text = cls._normalized_recall_text(
+            query[:_RECALL_QUERY_MATCH_CHARS]
+        )
+        lexical_parts = cls._recall_lexical_parts(normalized_text)
+        if (
+            lexical_parts
+            and all(cls._is_han_token(part) for part in lexical_parts)
+            and not cls._query_has_concrete_han_topic(query)
+        ):
+            return False
+        topical_tokens = cls._query_topical_tokens(query)
+        if not topical_tokens:
+            return False
+        lexical_tokens = set(
+            cls._recall_lexical_parts(
+                cls._normalized_recall_text(query[:_RECALL_QUERY_MATCH_CHARS])
+            )
+        )
+        if any(scaffold <= lexical_tokens for scaffold in _RECALL_TOPIC_BEARING_SCAFFOLDS):
+            return True
+        if cls._query_has_identifier_like_topic(query):
+            return True
+        if cls._query_has_concrete_han_topic(query):
+            return True
+        return len(topical_tokens) >= 3
+
+    @classmethod
+    def _recall_match_text(cls, item: Dict[str, Any]) -> str:
+        uri = str(item.get("uri") or "")[:_RECALL_CANDIDATE_URI_CHARS].rstrip("/")
+        leaf = unquote(uri.rsplit("/", 1)[-1]) if uri else ""
+        if leaf.endswith(".md"):
+            leaf = leaf[:-3]
+        if (
+            leaf.startswith(".")
+            or cls._normalized_recall_text(leaf) in _RECALL_STRUCTURAL_URI_LEAVES
+        ):
+            leaf = ""
+        abstract = cls._recall_abstract(item)[:_RECALL_CANDIDATE_MATCH_CHARS]
+        return f"{leaf} {abstract}"
+
+    @staticmethod
+    def _is_han_token(token: str) -> bool:
+        return bool(token) and all(_is_han_codepoint(ch) for ch in token)
+
+    @classmethod
+    def _recall_topic_overlap_tokens(
+        cls,
+        item: Dict[str, Any],
+        query_tokens: List[str],
+    ) -> List[str]:
+        # Only the meaningful URI leaf and explicit summary/content count as
+        # evidence. Scheme, tenant, peer, and fixed namespace path components
+        # such as user/default/memories/entities are structural, not topical.
+        text_tokens = set(
+            cls._normalized_recall_tokens(cls._recall_match_text(item))
+        )
+        overlaps = [token for token in query_tokens if token in text_tokens]
+        lexical_overlaps = [
+            token for token in overlaps if not cls._is_han_token(token)
+        ]
+        overlap_han = [token for token in overlaps if cls._is_han_token(token)]
+        accepted_han: List[str] = []
+        if overlap_han:
+            longest_overlap = max(len(token) for token in overlap_han)
+            if longest_overlap >= 3 or cls._clamp_score(item.get("score")) >= 0.05:
+                accepted_han = overlap_han
+        return list(dict.fromkeys(lexical_overlaps + accepted_han))
+
+    @classmethod
+    def _recall_topic_overlap_boost(
+        cls,
+        item: Dict[str, Any],
+        query_tokens: List[str],
+    ) -> float:
+        accepted = cls._recall_topic_overlap_tokens(item, query_tokens)
+        lexical_count = sum(not cls._is_han_token(token) for token in accepted)
+        han_count = 1 if any(cls._is_han_token(token) for token in accepted) else 0
+        return min(0.2, (lexical_count + han_count) * 0.05)
 
     @classmethod
     def _recall_rank(cls, item: Dict[str, Any], query_tokens: List[str]) -> float:
-        text = f"{item.get('uri', '')} {cls._recall_abstract(item)}".lower()
-        overlap = sum(1 for token in query_tokens if token in text)
-        overlap_boost = min(0.2, overlap * 0.05)
-        leaf_boost = 0.12 if item.get("level") == 2 else 0.0
-        return cls._clamp_score(item.get("score")) + leaf_boost + overlap_boost
+        overlap_boost = cls._recall_topic_overlap_boost(item, query_tokens)
+        topical_leaf_boost = (
+            0.12 if item.get("level") == 2 and overlap_boost > 0 else 0.0
+        )
+        return (
+            cls._clamp_score(item.get("score"))
+            + overlap_boost
+            + topical_leaf_boost
+        )
+
+    @classmethod
+    def _is_contentless_summary_candidate(cls, item: Dict[str, Any]) -> bool:
+        uri = str(item.get("uri") or "").strip()
+        return (
+            uri.endswith(
+                ("/.abstract.md", "/.overview.md", "/.read.md", "/.full.md")
+            )
+            and not cls._recall_abstract(item)
+        )
 
     @classmethod
     def _select_recall_candidates(
@@ -4169,38 +5442,185 @@ class OpenVikingMemoryProvider(MemoryProvider):
         *,
         limit: int,
         score_threshold: float,
+        deadline: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         seen_uri = set()
         seen_key = set()
         filtered: List[Dict[str, Any]] = []
+        tokens = cls._query_topical_tokens(query)
         for item in items:
-            uri = str(item.get("uri") or "").strip()
-            if not uri or uri in seen_uri:
+            if deadline is not None and time.monotonic() >= deadline:
+                return []
+            raw_uri = item.get("uri")
+            if not isinstance(raw_uri, str) or len(raw_uri) > _RECALL_CANDIDATE_URI_CHARS:
                 continue
-            if cls._clamp_score(item.get("score")) < score_threshold:
+            uri = raw_uri.strip()
+            normalized_uri = cls._normalized_recall_text(uri)
+            if (
+                not uri.startswith("viking://")
+                or any(
+                    ch in "<>"
+                    or unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+                    for ch in uri
+                )
+                or normalized_uri in seen_uri
+            ):
+                continue
+            if not cls._is_finite_recall_score(item.get("score")):
+                continue
+            # Pseudo-summary search hits are not evidence by themselves. When
+            # OpenViking returned neither abstract nor content, omit them
+            # instead of spending the bounded full-read budget on a directory
+            # marker or injecting a URI as if it were a summary.
+            if cls._is_contentless_summary_candidate(item):
+                continue
+            # Automatic find is precision-first: semantic score alone cannot
+            # inject a memory because the current query has no session context.
+            # Require an exact substantive token/gram match; explicit deep
+            # viking_search remains available for synonym-only retrieval.
+            admitting_tokens = cls._recall_topic_overlap_tokens(item, tokens)
+            if not admitting_tokens:
+                continue
+            # `_recall_rank` uses the same conditional leaf semantics for
+            # admission and final ordering, so unrelated L2 candidates cannot
+            # regain a boost later.
+            effective_score = cls._recall_rank(item, tokens)
+            if effective_score < score_threshold:
                 continue
             key = cls._dedupe_key(item)
             if key in seen_key:
                 continue
-            seen_uri.add(uri)
+            seen_uri.add(normalized_uri)
             seen_key.add(key)
-            filtered.append(item)
+            selected_item = _RecallCandidate(item)
+            selected_item.admitting_tokens = admitting_tokens
+            filtered.append(selected_item)
 
-        tokens = cls._query_tokens(query)
         filtered.sort(key=lambda item: cls._recall_rank(item, tokens), reverse=True)
         return filtered[:limit]
 
-    @staticmethod
-    def _extract_read_content(resp: Any) -> str:
-        result = OpenVikingMemoryProvider._unwrap_result(resp)
+    @classmethod
+    def _extract_read_content(
+        cls,
+        resp: Any,
+        *,
+        max_chars: int,
+        query_tokens: Optional[List[str]] = None,
+    ) -> str:
+        if max_chars <= 0:
+            return ""
+        result = cls._unwrap_result(resp)
+
+        def _bounded(value: str) -> str:
+            if query_tokens:
+                source = _bounded_unicode_head_tail(value, max_chars)
+                return cls._bounded_recall_evidence(
+                    source,
+                    max_chars,
+                    query_tokens,
+                )
+            return _bounded_unicode_prefix(value, max_chars).strip()
+
         if isinstance(result, str):
-            return result.strip()
+            return _bounded(result)
         if isinstance(result, dict):
             for key in ("content", "text"):
                 value = result.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
+                if isinstance(value, str):
+                    bounded = _bounded(value)
+                    if bounded:
+                        return bounded
         return ""
+
+    @classmethod
+    def _bounded_recall_evidence(
+        cls,
+        content: str,
+        max_chars: int,
+        query_tokens: Optional[List[str]] = None,
+    ) -> str:
+        """Bound content while retaining the exact text behind topic overlap."""
+        content = content.strip()
+        if max_chars <= 0:
+            return ""
+        if len(content) <= max_chars:
+            return content
+
+        marker = " … "
+        body_budget = max_chars - (2 * len(marker))
+        if body_budget <= 0:
+            return content[:max_chars].rstrip()
+
+        normalized_parts: List[str] = []
+        source_spans: List[tuple[int, int]] = []
+        index = 0
+        while index < len(content):
+            end = index + 1
+            while end < len(content) and unicodedata.category(content[end]).startswith("M"):
+                end += 1
+            normalized_cluster = cls._normalized_recall_text(content[index:end])
+            normalized_parts.append(normalized_cluster)
+            source_spans.extend([(index, end)] * len(normalized_cluster))
+            index = end
+        normalized = "".join(normalized_parts)
+
+        evidence_span: Optional[tuple[int, int]] = None
+        for token in query_tokens or []:
+            search_from = 0
+            while True:
+                match_at = normalized.find(token, search_from)
+                if match_at < 0:
+                    break
+                match_end = match_at + len(token)
+                if match_end > len(source_spans):
+                    break
+                if cls._is_han_token(token):
+                    exact_lexical_match = True
+                else:
+                    before = normalized[match_at - 1] if match_at > 0 else ""
+                    after = normalized[match_end] if match_end < len(normalized) else ""
+                    before_continues = bool(before) and (
+                        before.isalnum()
+                        or before == "_"
+                        or unicodedata.category(before).startswith("M")
+                    )
+                    after_continues = bool(after) and (
+                        after.isalnum()
+                        or after == "_"
+                        or unicodedata.category(after).startswith("M")
+                    )
+                    exact_lexical_match = not before_continues and not after_continues
+                if exact_lexical_match:
+                    evidence_span = (
+                        source_spans[match_at][0],
+                        source_spans[match_end - 1][1],
+                    )
+                    break
+                search_from = match_at + 1
+            if evidence_span is not None:
+                break
+
+        if evidence_span is not None:
+            evidence_start, evidence_end = evidence_span
+            evidence_chars = evidence_end - evidence_start
+            if evidence_chars >= body_budget:
+                body = content[evidence_start : evidence_start + body_budget]
+            else:
+                context_before = (body_budget - evidence_chars) // 2
+                start = max(0, evidence_start - context_before)
+                end = min(len(content), start + body_budget)
+                if end < evidence_end:
+                    end = evidence_end
+                    start = max(0, end - body_budget)
+                body = content[start:end]
+            return f"{marker}{body.strip()}{marker}"[:max_chars].rstrip()
+
+        head_chars = body_budget // 2
+        tail_chars = body_budget - head_chars
+        return (
+            f"{content[:head_chars].rstrip()}{marker}"
+            f"{content[-tail_chars:].lstrip()}"
+        )[:max_chars].rstrip()
 
     def _resolve_recall_content(
         self,
@@ -4212,30 +5632,60 @@ class OpenVikingMemoryProvider(MemoryProvider):
         request_timeout: float,
         read_state: Dict[str, int],
         full_read_limit: int,
+        max_content_chars: int,
+        query_tokens: Optional[List[str]] = None,
     ) -> str:
-        abstract = self._recall_abstract(item)
-        has_explicit_summary = any(
-            isinstance(item.get(key), str) and item.get(key).strip()
-            for key in ("abstract", "overview", "text", "content")
+        if max_content_chars <= 0 or time.monotonic() >= deadline:
+            return ""
+        abstract = self._bounded_recall_evidence(
+            self._recall_abstract(item),
+            max_content_chars,
+            query_tokens,
         )
+        has_explicit_summary = bool(abstract)
         if prefer_abstract and has_explicit_summary:
             return abstract
-        uri = str(item.get("uri") or "")
+        raw_uri = item.get("uri")
+        uri = (
+            raw_uri
+            if isinstance(raw_uri, str) and len(raw_uri) <= _RECALL_CANDIDATE_URI_CHARS
+            else ""
+        )
         if uri and (item.get("level") == 2 or not has_explicit_summary):
             if read_state["full_reads"] >= full_read_limit:
                 return abstract
             try:
                 timeout = self._remaining_recall_timeout(deadline, request_timeout)
                 read_state["full_reads"] += 1
-                content = self._extract_read_content(
-                    client.get(
+                read_response = _run_isolated_until_deadline(
+                    lambda: client.get(
                         "/api/v1/content/read",
                         params={"uri": uri},
                         timeout=timeout,
-                    )
+                        deadline=deadline,
+                    ),
+                    deadline,
+                )
+                content = self._extract_read_content(
+                    read_response,
+                    max_chars=_RECALL_CANDIDATE_MATCH_CHARS,
+                    query_tokens=query_tokens,
                 )
                 if content:
-                    return content
+                    bounded_content = self._bounded_recall_evidence(
+                        content,
+                        max_content_chars,
+                        query_tokens,
+                    )
+                    if query_tokens:
+                        content_tokens = set(
+                            self._normalized_recall_tokens(bounded_content)
+                        )
+                        if not any(
+                            token in content_tokens for token in query_tokens
+                        ):
+                            return abstract
+                    return bounded_content
             except Exception as e:
                 logger.debug("OpenViking prefetch full read failed for %s: %s", uri, e)
         return abstract
@@ -4245,6 +5695,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         client: _VikingClient,
         items: List[Dict[str, Any]],
         *,
+        query_tokens: Optional[List[str]] = None,
         prefer_abstract: bool,
         max_injected_chars: int,
         deadline: float,
@@ -4255,6 +5706,28 @@ class OpenVikingMemoryProvider(MemoryProvider):
         total_chars = 0
         read_state = {"full_reads": 0}
         for item in items:
+            if time.monotonic() >= deadline:
+                return []
+            separator_chars = 1 if entries else 0
+            remaining_chars = max_injected_chars - total_chars - separator_chars
+            if remaining_chars <= 0:
+                break
+            envelope = "\n".join([
+                f"- [{self._recall_category(item)}]",
+                f"  <uri>{item.get('uri', '')}</uri>",
+            ]) + "\n  "
+            content_budget = min(
+                _RECALL_CANDIDATE_MATCH_CHARS,
+                remaining_chars - len(envelope),
+            )
+            if content_budget <= 0:
+                continue
+            raw_admitting_tokens = getattr(item, "admitting_tokens", None)
+            evidence_tokens = (
+                [token for token in raw_admitting_tokens if isinstance(token, str)]
+                if isinstance(raw_admitting_tokens, list)
+                else query_tokens
+            )
             content = self._resolve_recall_content(
                 client,
                 item,
@@ -4263,16 +5736,32 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 request_timeout=request_timeout,
                 read_state=read_state,
                 full_read_limit=full_read_limit,
+                max_content_chars=content_budget,
+                query_tokens=evidence_tokens,
             )
+            if time.monotonic() >= deadline:
+                return []
             if not content:
                 continue
-            entry = "\n".join([
-                f"- [{self._recall_category(item)}]",
-                f"  <uri>{item.get('uri', '')}</uri>",
-                *[f"  {line}" for line in content.splitlines()],
-            ])
+            flattened_content = " ".join(content.splitlines())
+            flattened_content = self._bounded_recall_evidence(
+                flattened_content,
+                content_budget,
+                evidence_tokens,
+            )
+            if not flattened_content:
+                continue
+            if evidence_tokens:
+                flattened_tokens = set(
+                    self._normalized_recall_tokens(flattened_content)
+                )
+                if not any(token in flattened_tokens for token in evidence_tokens):
+                    continue
+            entry = f"{envelope}{flattened_content}"
             separator_chars = 1 if entries else 0
             projected_chars = total_chars + separator_chars + len(entry)
+            if time.monotonic() >= deadline:
+                return []
             if projected_chars > max_injected_chars:
                 continue
             entries.append(entry)
@@ -4538,9 +6027,51 @@ class OpenVikingMemoryProvider(MemoryProvider):
         session_id: str = "",
         messages: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """Record the conversation turn in OpenViking's session (non-blocking)."""
-        if not self._ensure_client():
+        """Reserve, prepare, and register one ordered session writer."""
+        with self._sync_reservation_condition:
+            if self._shutting_down:
+                return
+            sid = str(session_id or self._session_id).strip()
+            if not sid:
+                return
+            self._sync_reservations[sid] = self._sync_reservations.get(sid, 0) + 1
+        try:
+            self._sync_turn_reserved(
+                sid,
+                user_content,
+                assistant_content,
+                messages=messages,
+            )
+        finally:
+            with self._sync_reservation_condition:
+                remaining = self._sync_reservations.get(sid, 1) - 1
+                if remaining > 0:
+                    self._sync_reservations[sid] = remaining
+                else:
+                    self._sync_reservations.pop(sid, None)
+                self._sync_reservation_condition.notify_all()
+
+    def _sync_turn_reserved(
+        self,
+        sid: str,
+        user_content: str,
+        assistant_content: str,
+        *,
+        messages: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Prepare a turn while its session-switch reservation is held."""
+        if not self._wait_for_session_finalizer(sid, _DEFERRED_COMMIT_TIMEOUT):
+            logger.warning(
+                "OpenViking recovery/finalizer for %s did not drain; skipping turn",
+                sid,
+            )
             return
+        with self._session_state_lock:
+            connection_snapshot = self._session_connection_snapshots.get(sid)
+        if connection_snapshot is None:
+            if not self._ensure_client():
+                return
+            connection_snapshot = self._conn_snapshot
 
         user_content = _derive_openviking_user_text(user_content)
         if not user_content:
@@ -4557,9 +6088,14 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 if message.get("role") == "user":
                     message["content"] = user_content
                     break
+        sealed_agent = (
+            connection_snapshot[4]
+            if connection_snapshot is not None
+            else self._agent
+        )
         batch_messages = self._messages_to_openviking_batch(
             turn_messages,
-            assistant_peer_id=getattr(self, "_agent", _DEFAULT_AGENT),
+            assistant_peer_id=sealed_agent,
         )
 
         if _sync_trace_enabled():
@@ -4568,7 +6104,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 "messages_param_supported=true messages_present=%s message_count=%s "
                 "turn_message_count=%d batch_message_count=%d user_len=%d assistant_len=%d "
                 "user_preview=%r assistant_preview=%r",
-                session_id,
+                sid,
                 self._session_id,
                 messages is not None,
                 len(messages) if messages is not None else None,
@@ -4580,25 +6116,22 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 _preview(assistant_content),
             )
 
-        # Snapshot the sid and bump the turn counter atomically so a
-        # concurrent on_session_switch/on_session_end can't interleave its
-        # snapshot+reset between the read and the increment (lost turn) and so
-        # the turn is unambiguously attributed to the session it targets.
-        with self._session_state_lock:
-            sid = str(session_id or self._session_id).strip()
-            if not sid:
-                return
-            self._turn_count += 1
-
-        self._mark_session_pending(sid)
-
         def _sync():
+            if self._shutting_down:
+                return
             next_batch_index = 0
+
+            def _bound_client() -> _VikingClient:
+                if connection_snapshot is None:
+                    return self._new_client()
+                return self._client_from_snapshot(connection_snapshot)
 
             def _post_unsent_messages_individually(client: _VikingClient) -> None:
                 nonlocal next_batch_index
                 path = f"/api/v1/sessions/{sid}/messages"
                 while next_batch_index < len(batch_messages):
+                    if self._shutting_down:
+                        return
                     if _sync_trace_enabled():
                         logger.info(
                             "OpenViking sync_turn trace: POST %s message_index=%d payload=%s",
@@ -4613,6 +6146,8 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 nonlocal next_batch_index
                 if batch_messages:
                     while next_batch_index < len(batch_messages):
+                        if self._shutting_down:
+                            return
                         batch_end = min(
                             next_batch_index + _SESSION_MESSAGE_BATCH_LIMIT,
                             len(batch_messages),
@@ -4647,16 +6182,19 @@ class OpenVikingMemoryProvider(MemoryProvider):
                     sid,
                     user_content[:4000],
                     self._message_text(assistant_content)[:4000],
+                    assistant_peer_id=sealed_agent,
                 )
 
             try:
-                client = self._new_client()
+                client = _bound_client()
                 _post_turn(client)
             except Exception as e:
+                if self._shutting_down:
+                    return
                 logger.debug("OpenViking sync_turn failed, reconnecting: %s", e)
                 retry_client = None
                 try:
-                    retry_client = self._new_client()
+                    retry_client = _bound_client()
                     _post_turn(retry_client)
                 except Exception as retry_error:
                     if (
@@ -4682,7 +6220,36 @@ class OpenVikingMemoryProvider(MemoryProvider):
                             return
                     logger.warning("OpenViking sync_turn failed: %s", retry_error)
 
-        self._spawn_writer(sid, _sync, name="openviking-sync")
+        # Publish turn accounting, the recovery marker, and the tracked writer
+        # as one atomic phase against shutdown and session rotation.
+        with self._sync_reservation_condition:
+            if self._shutting_down:
+                return
+            prior_snapshot = self._session_connection_snapshots.get(sid)
+            if (
+                connection_snapshot is not None
+                and prior_snapshot is not None
+                and prior_snapshot != connection_snapshot
+            ):
+                logger.warning(
+                    "OpenViking session %s is already bound to another connection; "
+                    "skipping cross-identity write",
+                    sid,
+                )
+                return
+            if connection_snapshot is not None:
+                self._session_connection_snapshots[sid] = connection_snapshot
+            self._turn_count += 1
+            self._mark_session_pending(sid, connection_snapshot)
+            try:
+                self._spawn_writer(sid, _sync, name="openviking-sync")
+            except BaseException:
+                if self._session_id == sid and self._turn_count > 0:
+                    self._turn_count -= 1
+                remaining_turns = self._turn_count if self._session_id == sid else 0
+                if remaining_turns == 0:
+                    self._clear_pending_session(sid)
+                raise
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Commit the session to trigger memory extraction.
@@ -4690,16 +6257,21 @@ class OpenVikingMemoryProvider(MemoryProvider):
         OpenViking automatically extracts 6 categories of memories:
         profile, preferences, entities, events, cases, and patterns.
         """
-        if not self._ensure_client():
-            return
-
         # Snapshot sid + turn count atomically against a concurrent sync_turn
-        # increment. on_session_end runs at teardown so the drain+commit stays
-        # synchronous here (we want it to land before the process exits), but
-        # the counter read must still be consistent.
-        with self._session_state_lock:
+        # increment. Bound sessions use their sealed client even if replacement
+        # configuration is unavailable or has switched tenants.
+        with self._sync_reservation_condition:
             sid = self._session_id
+            while self._sync_reservations.get(sid, 0) > 0:
+                self._sync_reservation_condition.wait()
             turn_count = self._turn_count
+            connection_snapshot = self._session_connection_snapshots.get(sid)
+        if connection_snapshot is not None:
+            session_client = self._client_from_snapshot(connection_snapshot)
+        else:
+            session_client = self._ensure_client()
+            if session_client is None:
+                return
 
         # Commit only after session writes drain.
         if not self._drain_writers(sid, timeout=_SESSION_DRAIN_TIMEOUT):
@@ -4708,11 +6280,18 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 sid,
             )
             return
-
-        if not self._session_needs_commit(sid, turn_count):
+        if self._shutting_down:
             return
 
-        if self._commit_session(sid, turn_count, context="on session end"):
+        if not self._session_needs_commit(sid, turn_count, session_client):
+            return
+
+        if self._commit_session(
+            sid,
+            turn_count,
+            context="on session end",
+            client=session_client,
+        ):
             # Mark clean so a follow-up on_session_switch skips its own commit.
             with self._session_state_lock:
                 if self._session_id == sid:
@@ -4741,11 +6320,26 @@ class OpenVikingMemoryProvider(MemoryProvider):
         ``_turn_count``.
         """
         new_id = str(new_session_id or "").strip()
-        if not new_id or not self._ensure_client():
+        if not new_id:
             return
 
         rewound = bool(kwargs.get("rewound"))
         compression = kwargs.get("reason") == "compression"
+
+        with self._session_state_lock:
+            current_session_id = self._session_id
+        if new_id != current_session_id:
+            if not self._wait_for_session_finalizer(new_id, _DEFERRED_COMMIT_TIMEOUT):
+                logger.warning(
+                    "OpenViking prior finalizer for resumed session %s did not drain; "
+                    "leaving provider binding unchanged",
+                    new_id,
+                )
+                return
+            # A resumed logical session starts a new extraction generation.
+            # Its connection seal is deliberately retained, but its terminal
+            # commit guard belongs only to the prior generation.
+            self._clear_session_committed(new_id)
 
         # Rotate cached session state synchronously (cheap, in-memory) and
         # snapshot the old session under the lock so a concurrent sync_turn
@@ -4754,8 +6348,10 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # (drain + pending-token GET + commit POST, potentially many seconds)
         # is then offloaded so /new, /branch, /resume, /undo never block the
         # caller's command thread (cf. the end-of-turn-sync offload in #41945).
-        with self._session_state_lock:
+        with self._sync_reservation_condition:
             old_session_id = self._session_id
+            while self._sync_reservations.get(old_session_id, 0) > 0:
+                self._sync_reservation_condition.wait()
             old_turn_count = self._turn_count
             rotate = not (rewound or new_id == old_session_id)
             if rotate:
@@ -4769,13 +6365,16 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 self._turn_count = 0
 
         if compression:
-            # Discard both old and new session IDs so the profile is re-injected
-            # after in-place or forked compression. The key stored in
-            # _profile_prefetched_sessions may be either the session_id passed
-            # to prefetch() or self._session_id, so discard both to be safe.
-            self._profile_prefetched_sessions.discard(old_session_id)
-            self._profile_prefetched_sessions.discard(new_id)
+            # Compression replaces the live transcript prefix, so the original
+            # sidecar is no longer present regardless of turn position.
+            for session_key in {old_session_id, new_id}:
+                self._profile_prefetched_sessions.discard(session_key)
+        elif rewound:
+            if kwargs.get("session_start_memory_removed") is True:
+                for session_key in {old_session_id, new_id}:
+                    self._profile_prefetched_sessions.discard(session_key)
 
+        if compression:
             if not rotate and old_session_id:
                 # In-place compression (the default) keeps the same session id.
                 # compress_context() has just committed it, latching the guard —
@@ -4799,8 +6398,12 @@ class OpenVikingMemoryProvider(MemoryProvider):
             )
             return
 
-        # Drain + commit the OLD session off the command thread.
-        if old_session_id:
+        # Drain + commit the OLD session off the command thread. A session that
+        # already has a sealed connection never depends on replacement config.
+        if old_session_id and (
+            old_session_id in self._session_connection_snapshots
+            or self._ensure_client() is not None
+        ):
             self._finalize_session_async(old_session_id, old_turn_count, context="on switch")
 
         logger.debug(
@@ -4808,10 +6411,11 @@ class OpenVikingMemoryProvider(MemoryProvider):
             old_session_id, new_id, parent_session_id, reset,
         )
 
-    def _build_memory_uri(self, subdir: str) -> str:
+    def _build_memory_uri(self, subdir: str, *, agent: Optional[str] = None) -> str:
         """Build a viking:// memory URI under the configured peer namespace."""
         slug = uuid.uuid4().hex[:12]
-        return f"viking://user/peers/{self._agent}/memories/{subdir}/mem_{slug}.md"
+        peer = self._agent if agent is None else agent
+        return f"viking://user/peers/{peer}/memories/{subdir}/mem_{slug}.md"
 
     def on_memory_write(
         self,
@@ -4821,16 +6425,27 @@ class OpenVikingMemoryProvider(MemoryProvider):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Mirror successful built-in memory additions to OpenViking."""
-        if action != "add" or not content or not self._ensure_client():
+        if action != "add" or not content:
             return
+        published_client = self._ensure_client()
+        if published_client is None:
+            return
+        connection_snapshot = self._conn_snapshot or (
+            self._endpoint,
+            self._api_key,
+            self._account,
+            self._user,
+            self._agent,
+        )
+        sealed_client = self._client_from_snapshot(connection_snapshot)
+        sealed_agent = connection_snapshot[4]
 
         subdir = _MEMORY_WRITE_TARGET_SUBDIR_MAP.get(target, _DEFAULT_MEMORY_SUBDIR)
-        uri = self._build_memory_uri(subdir)
+        uri = self._build_memory_uri(subdir, agent=sealed_agent)
 
         def _write():
             try:
-                client = self._new_client()
-                client.post("/api/v1/content/write", {
+                sealed_client.post("/api/v1/content/write", {
                     "uri": uri,
                     "content": content,
                     "mode": "create",
@@ -4863,9 +6478,19 @@ class OpenVikingMemoryProvider(MemoryProvider):
         ]
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
-        if not self._ensure_client():
+        session_id = str(kwargs.get("session_id") or self._session_id or "").strip()
+        client = self._client_for_session_transaction(session_id)
+        if client is None:
             return tool_error("OpenViking server not connected")
 
+        token = _TRANSACTION_CLIENT.set(client)
+        with self._session_state_lock:
+            transaction_snapshot = self._session_connection_snapshots.get(session_id)
+        if transaction_snapshot is None:
+            with self._client_refresh_lock:
+                transaction_snapshot = self._conn_snapshot
+        snapshot_token = _TRANSACTION_SNAPSHOT.set(transaction_snapshot)
+        session_token = _TRANSACTION_SESSION_ID.set(session_id)
         try:
             if tool_name == "viking_search":
                 return self._tool_search(args)
@@ -4882,11 +6507,16 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return tool_error(f"Unknown tool: {tool_name}")
         except Exception as e:
             return tool_error(str(e))
+        finally:
+            _TRANSACTION_SESSION_ID.reset(session_token)
+            _TRANSACTION_SNAPSHOT.reset(snapshot_token)
+            _TRANSACTION_CLIENT.reset(token)
 
     def shutdown(self) -> None:
         # Stop deferred finalizers from issuing new commits against a
         # torn-down client, then drain everything still in flight.
-        self._shutting_down = True
+        with self._sync_reservation_condition:
+            self._shutting_down = True
         # Wait for every in-flight writer across all tracked sessions.
         with self._inflight_lock:
             all_workers = [
@@ -4902,6 +6532,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # above makes its health-wait loop bail out promptly so the join lands.
         with self._runtime_start_lock:
             runtime_start_thread = self._runtime_start_thread
+            candidate_autostart_thread = self._candidate_autostart_thread
         for t in all_workers:
             if t.is_alive():
                 t.join(timeout=5.0)
@@ -4913,6 +6544,27 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 t.join(timeout=5.0)
         if runtime_start_thread is not None and runtime_start_thread.is_alive():
             runtime_start_thread.join(timeout=5.0)
+        if (
+            candidate_autostart_thread is not None
+            and candidate_autostart_thread.is_alive()
+        ):
+            candidate_autostart_thread.join(timeout=5.0)
+        self._release_runtime_started_process(terminate=True)
+        still_alive = any(
+            t.is_alive()
+            for t in all_workers + deferred_workers + memory_write_workers
+        ) or (
+            runtime_start_thread is not None and runtime_start_thread.is_alive()
+        ) or (
+            candidate_autostart_thread is not None
+            and candidate_autostart_thread.is_alive()
+        )
+        if still_alive:
+            logger.warning(
+                "OpenViking shutdown retained its ownership lock because tracked "
+                "work is still active"
+            )
+            return
         # Clear atexit reference so it doesn't double-commit.
         global _last_active_provider
         if _last_active_provider is self:
@@ -4946,7 +6598,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         treat None as "unknown" and fall back to the exception-based path.
         """
         try:
-            resp = self._client.get("/api/v1/fs/stat", params={"uri": uri})
+            resp = self._transaction_client().get("/api/v1/fs/stat", params={"uri": uri})
         except Exception:
             return None
         result = self._unwrap_result(resp)
@@ -4974,10 +6626,11 @@ class OpenVikingMemoryProvider(MemoryProvider):
             payload["limit"] = args["limit"]
 
         endpoint = "/api/v1/search/search" if mode == "deep" else "/api/v1/search/find"
-        if endpoint == "/api/v1/search/search" and self._session_id:
-            payload["session_id"] = self._session_id
+        transaction_session_id = _TRANSACTION_SESSION_ID.get() or self._session_id
+        if endpoint == "/api/v1/search/search" and transaction_session_id:
+            payload["session_id"] = transaction_session_id
 
-        resp = self._client.post(endpoint, payload)
+        resp = self._transaction_client().post(endpoint, payload)
         result = resp.get("result", {})
 
         # Format results for the model — keep it concise
@@ -5039,13 +6692,13 @@ class OpenVikingMemoryProvider(MemoryProvider):
                 endpoint = "/api/v1/content/overview"
 
         try:
-            resp = self._client.get(endpoint, params={"uri": resolved_uri})
+            resp = self._transaction_client().get(endpoint, params={"uri": resolved_uri})
         except Exception:
             # OpenViking may return HTTP 500 for abstract/overview reads on normal
             # file URIs (mem_*.md). For those, gracefully fallback to full read.
             if not summary_level or resolved_uri != uri or used_fallback:
                 raise
-            resp = self._client.get("/api/v1/content/read", params={"uri": uri})
+            resp = self._transaction_client().get("/api/v1/content/read", params={"uri": uri})
             used_fallback = True
 
         result = self._unwrap_result(resp)
@@ -5149,7 +6802,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         # Map action to the correct fs endpoint (all GET with uri= param)
         endpoint_map = {"tree": "/api/v1/fs/tree", "list": "/api/v1/fs/ls", "stat": "/api/v1/fs/stat"}
         endpoint = endpoint_map.get(action, "/api/v1/fs/ls")
-        resp = self._client.get(endpoint, params={"uri": path})
+        resp = self._transaction_client().get(endpoint, params={"uri": path})
         result = self._unwrap_result(resp)
 
         # Format list/tree results for readability
@@ -5181,13 +6834,15 @@ class OpenVikingMemoryProvider(MemoryProvider):
 
         category = args.get("category", "")
         subdir = _CATEGORY_SUBDIR_MAP.get(category, _DEFAULT_MEMORY_SUBDIR)
-        uri = self._build_memory_uri(subdir)
+        snapshot = _TRANSACTION_SNAPSHOT.get()
+        sealed_agent = snapshot[4] if snapshot is not None else self._agent
+        uri = self._build_memory_uri(subdir, agent=sealed_agent)
 
         # Write directly via content/write API.
         # This creates the file, stores the content, and queues vector indexing
         # in a single call — no dependency on session commit / VLM extraction.
         try:
-            result = self._client.post("/api/v1/content/write", {
+            result = self._transaction_client().post("/api/v1/content/write", {
                 "uri": uri,
                 "content": content,
                 "mode": "create",
@@ -5206,7 +6861,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
         if error:
             return tool_error(error)
 
-        resp = self._client.delete(
+        resp = self._transaction_client().delete(
             "/api/v1/fs",
             params={"uri": uri, "recursive": False},
         )
@@ -5270,7 +6925,9 @@ class OpenVikingMemoryProvider(MemoryProvider):
                         upload_path = source_path
                     else:
                         return tool_error(f"Unsupported local resource path: {url}")
-                    payload["temp_file_id"] = self._client.upload_temp_file(upload_path)
+                    payload["temp_file_id"] = self._transaction_client().upload_temp_file(
+                        upload_path
+                    )
                 elif _is_local_path_reference(url):
                     return tool_error(f"Local resource path does not exist: {url}")
                 else:
@@ -5278,7 +6935,7 @@ class OpenVikingMemoryProvider(MemoryProvider):
             else:
                 payload["path"] = url
 
-            resp = self._client.post("/api/v1/resources", payload)
+            resp = self._transaction_client().post("/api/v1/resources", payload)
             result = resp.get("result", {})
         finally:
             if cleanup_path:

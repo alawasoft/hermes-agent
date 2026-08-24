@@ -10427,10 +10427,21 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
         cut_idx = user_indices[target_ordinal]
 
         removed_count = len(warm_history) - cut_idx
+        removed_history = warm_history[cut_idx:]
+        session_start_memory_removed = any(
+            "## OpenViking Context" in str(message.get("api_content") or "")
+            and (
+                '<user-profile uri="viking://' in str(message.get("api_content") or "")
+                or "<available-memories>" in str(message.get("api_content") or "")
+            )
+            for message in removed_history
+            if isinstance(message, dict)
+        )
         truncated, live_view = history_before_user_originated_turn(
             warm_history, cut_idx
         )
         removed_text = self._undo_content_to_text(live_view.get("content"))
+
 
         # Soft-delete the truncated rows on disk so re-prompts and search
         # see the clean transcript while the rows survive for audit.
@@ -10487,6 +10498,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
                         parent_session_id="",
                         reset=False,
                         rewound=True,
+                        session_start_memory_removed=session_start_memory_removed,
                     )
             except Exception:
                 pass

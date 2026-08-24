@@ -114,3 +114,64 @@ def test_boundary_commit_switch_still_fires_when_end_raises():
     assert ("switch", "new-sid", True) in provider.calls
 
 
+def test_direct_session_end_waits_behind_queued_sync():
+    started = threading.Event()
+    release = threading.Event()
+
+    class _BlockedSyncProvider(_RecordingProvider):
+        def sync_turn(self, user_content, assistant_content, **kwargs):  # type: ignore[override]
+            started.set()
+            release.wait(timeout=2)
+            self.calls.append(("sync_turn", kwargs.get("session_id", "")))
+
+    provider = _BlockedSyncProvider()
+    mm = _make_manager(provider)
+    mm.sync_all("user", "assistant", session_id="old-sid")
+    assert started.wait(timeout=1)
+
+    boundary = threading.Thread(
+        target=mm.on_session_end,
+        args=([{"role": "user", "content": "user"}],),
+    )
+    boundary.start()
+    time.sleep(0.05)
+    assert boundary.is_alive()
+    assert provider.calls == []
+
+    release.set()
+    boundary.join(timeout=2)
+    assert not boundary.is_alive()
+    assert [call[0] for call in provider.calls] == ["sync_turn", "end"]
+
+
+def test_direct_session_switch_waits_behind_queued_sync():
+    started = threading.Event()
+    release = threading.Event()
+
+    class _BlockedSyncProvider(_RecordingProvider):
+        def sync_turn(self, user_content, assistant_content, **kwargs):  # type: ignore[override]
+            started.set()
+            release.wait(timeout=2)
+            self.calls.append(("sync_turn", kwargs.get("session_id", "")))
+
+    provider = _BlockedSyncProvider()
+    mm = _make_manager(provider)
+    mm.sync_all("user", "assistant", session_id="old-sid")
+    assert started.wait(timeout=1)
+
+    boundary = threading.Thread(
+        target=mm.on_session_switch,
+        args=("new-sid",),
+        kwargs={"parent_session_id": "old-sid"},
+    )
+    boundary.start()
+    time.sleep(0.05)
+    assert boundary.is_alive()
+    assert provider.calls == []
+
+    release.set()
+    boundary.join(timeout=2)
+    assert not boundary.is_alive()
+    assert [call[0] for call in provider.calls] == ["sync_turn", "switch"]
+
+
